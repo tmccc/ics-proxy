@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from .managed_records import TerminalCurrent
+from .start_policy import owner_start_can_defer_stops
 from .start_settlement import RetirementCandidate
 from .store import RecoveryRequiredError, fingerprint
 
@@ -44,13 +45,19 @@ def complete_record(c: ManagedController, record: TerminalCurrent | RetirementCa
     c.session.journal.current_change.settle_terminal(record, c.current.selected)
 
 
-# Only closed ordinary charging debt permits automatic metadata retirement or internal Pause completion.
-def require_settled_debt(c: ManagedController) -> None:
+# Return whether an exact unsent overnight cutoff can settle with known Stop delivery still pending.
+def require_settled_debt(c: ManagedController, *, unsent_schedule_cutoff: bool = False) -> bool:
     from .trial_rollback import require_lifecycle_idle
 
-    j = c.session.journal
+    j, g = c.session.journal, c.session.gateway
     receipt = j.starts.receipt()
-    require_lifecycle_idle(c.session.gateway)
+    defer_stops = (
+        unsent_schedule_cutoff
+        and j.phase.read().active
+        and owner_start_can_defer_stops(c.charging, g.policy.owner_start_tag)
+    )
+    if not defer_stops:
+        require_lifecycle_idle(g)
     if (
         j.get("vendor_start_grant")
         or j.get("control", {}).get("start_pending")
@@ -60,6 +67,7 @@ def require_settled_debt(c: ManagedController) -> None:
         or j.has_unsettled_sessions()
     ):
         raise RecoveryRequiredError("terminal settlement awaits actual Start and lifecycle reconciliation")
+    return defer_stops
 
 
 # This restrictive claim can settle on the same connection after fresh zero proof of the current commissioned Boot.

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.3.0-rc7
+
+- Keep the next overnight window available when cutoff cancels an unsent Start and an exact earlier Stop is still queued.
+
 ## 0.3.0-rc6
 
 - Let an offline owner Start proceed while an exact Stop for a verified closed, vendor-mapped session awaits iCS.

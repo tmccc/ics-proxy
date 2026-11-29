@@ -34,7 +34,7 @@ from tests.test_managed_local_schedule import (
     use_legacy_overnight_start,
 )
 from tests.test_managed_offline_owner import OWNER_TAG
-from tests.test_managed_vendor_catchup import CatchupBench
+from tests.test_managed_vendor_catchup import CatchupBench, begin_scheduled_charge
 from tests.tls_support import tls as tls
 
 
@@ -523,6 +523,92 @@ async def test_unsent_schedule_cutoff_recovers_app_authority(
                 else:
                     await c.tick()
                     assert c.requests.intent() == intent and not starts(rig)
+
+
+# Intent: a previous mapped Stop may remain queued when the overnight cutoff wins before Start dispatch.
+# Why: a proved-unsent Start should allow the next night's fallback unless an explicit Pause takes precedence.
+@pytest.mark.parametrize("explicit_pause", [False, True], ids=["next-window", "explicit-pause"])
+async def test_unsent_cutoff_settles_while_prior_stop_remains_queued(
+    tmp_path, tls, unused_tcp_port, monkeypatch, explicit_pause
+):
+    clock = simulate_schedule_clock(monkeypatch)
+    monkeypatch.setattr(
+        managed_charging, "time", SimpleNamespace(time=time.time, monotonic=lambda: time.monotonic() + clock.elapsed)
+    )
+    async with managed_bench(
+        tmp_path, tls, unused_tcp_port, native_peer=SchedulePeer, bench_type=CatchupBench, time_zone=ZONE.key
+    ) as rig:
+        rig.prepared.config = replace(rig.prepared.config, owner_start_tag=OWNER_TAG, owner_schedule_timezone=ZONE.key)
+        async with connection(rig, "cutoff-with-prior-queued-stop", online=True) as test:
+            c, j, bench = test.controller, test.session.journal, rig.bench
+            await healthy(c)
+            previous, start, _, ended = await begin_scheduled_charge(SimpleNamespace(rig=rig, socket=test.charger), 0)
+            await until(lambda: j.vendor_id(previous) is not None and j.next_delivery() is None)
+            await bench.vendor_outage()
+            await until(lambda: not test.session.runtime.vendor_registered)
+            rig.peer.permission_enabled, rig.peer.plan_session = False, None
+            bench.cp, bench.connection = "B", "Plug"
+            report = {"transactionId": previous, "timestamp": ended.isoformat(), "meterStop": start["meterStart"]}
+            assert (await bench.call(test.charger, uuid.uuid4().hex, "StopTransaction", report))[0] == 3
+            await status(test, lambda value: value.get("charging_session_open") is False and value.get("power_w") == 0)
+            queued = j.next_delivery()
+            assert queued is not None and (queued.action, queued.state, queued.payload) == (
+                "StopTransaction",
+                "queued",
+                report,
+            )
+            assert j.outcomes.stop_report_closed(previous) and c.requests.intent().mode == "app"
+
+            reached, release = asyncio.Event(), asyncio.Event()
+            original_validate = test.session.gateway.charger.validate_send
+            assert original_validate is not None
+
+            # Hold the first Start after genuine native validation while its cutoff timer runs independently.
+            async def validate(action, payload):
+                outcome = await original_validate(action, payload)
+                if action == "RemoteStartTransaction" and not reached.is_set():
+                    reached.set()
+                    await release.wait()
+                return outcome
+
+            monkeypatch.setattr(test.session.gateway.charger, "validate_send", validate)
+            clock.now = MIDNIGHT + 6 * 3600 - 7
+            await c.tick()
+            pause = uuid.uuid4().hex
+            try:
+                await asyncio.wait_for(reached.wait(), 5)
+                assert bench.firmware.effective_limit() == 0 and not starts(rig)
+                clock.now = MIDNIGHT + 6 * 3600
+                clock.step_wall(MIDNIGHT + 6 * 3600 - 60)
+                c.charging.changed.set()
+                await until(lambda: c.requests.intent().mode == "paused")
+                assert j.get(AUTOMATIC_PAUSE_CAUSE) is None
+                if explicit_pause:
+                    c.command(pause, "pause", c.requests.intent().revision)
+            finally:
+                release.set()
+            await c.charging.settle()
+            await status(test, lambda value: value.get("local_hold_verified") is True)
+            occurrence, intent = j.get(LOCAL_SCHEDULE_OCCURRENCE), c.requests.intent()
+            assert j.starts.receipt()["stage"] == "unsent"
+            assert j.active() is None and not starts(rig) and not stops(bench)
+            assert bench.firmware.effective_limit() == 0 and j.next_delivery() == queued
+            assert c.requests.offline_pause_current(intent) is (not explicit_pause)
+
+            clock.now = MIDNIGHT + 24 * 3600
+            if explicit_pause:
+                await status(test, lambda _: c.requests.receipt(pause)["state"] == "completed")
+                assert c.requests.intent() == intent and j.get(LOCAL_SCHEDULE_OCCURRENCE) == occurrence
+            else:
+                assert j.get(AUTOMATIC_PAUSE_CAUSE) == {"revision": intent.revision, "cause": "local_charge"}
+                await status(test, lambda _: bool(starts(rig)))
+                assert j.get(LOCAL_SCHEDULE_OCCURRENCE)["request"] != occurrence["request"]
+            for _ in range(3):
+                await c.tick()
+            expected_starts = [] if explicit_pause else [{"connectorId": 1, "idTag": OWNER_TAG}]
+            assert [frame[3] for frame in starts(rig)] == expected_starts
+            assert not test.session.runtime.vendor_registered and j.next_delivery() == queued
+            assert j.db.execute("SELECT count(*) FROM outbox").fetchone()[0] == 1
 
 
 # Intent: the native session ID can lag behind the genuine cutoff Stop report, even across process replacement.

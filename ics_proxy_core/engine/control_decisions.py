@@ -2980,27 +2980,34 @@ class ControlDecisions:
     ) -> None:
         g, j = c.session.gateway, c.session.journal
         if records or internal:
+            intent = c.requests.intent()
+            unsent_schedule_cutoff = (
+                internal
+                and j.get("managed_internal_pause", {}).get("source") == "test"
+                and c.local_schedule.cutoff_pause_unsent(intent)
+            )
             try:
-                require_settled_debt(c)
+                require_settled_debt(c, unsent_schedule_cutoff=unsent_schedule_cutoff)
             except RecoveryRequiredError:
                 pass  # Unknown Start and lifecycle facts remain authoritative even at fresh native zero.
             else:
                 try:
                     with j.atomic():
                         c.require_paused(native)
-                        require_settled_debt(c)
-                        for record in records:
+                        defer_stops = require_settled_debt(c, unsent_schedule_cutoff=unsent_schedule_cutoff)
+                        # The cutoff can finish its own zero hold. Terminal records still need ordinary settlement.
+                        records_to_complete = () if defer_stops else records
+                        for record in records_to_complete:
                             complete_record(c, record)
                         if internal:
                             g.controls._complete(j.get("control")["ticket"], uncertain=False)
-                            intent = c.requests.intent()
                             if c.local_schedule.cutoff_pause_unsent(intent):
                                 record_automatic_pause(j, intent, "local_charge")
                 except sqlite3.Error as error:
                     if j.db.in_transaction:
                         raise
                     raise RecoveryRequiredError("verified Pause settlement awaits journal storage") from error
-                if any(isinstance(record, RetirementCandidate) for record in records):
+                if any(isinstance(record, RetirementCandidate) for record in records_to_complete):
                     j.starts.set_lease(None)
                     c.charging.changed.set()
 

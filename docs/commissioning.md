@@ -103,7 +103,8 @@ A pending iCS acknowledgement for an exact queued Stop can coexist with a manual
 while iCS is unavailable. The earlier charge must be closed on the charger and in the journal, with an
 established iCS transaction number. The proxy keeps the original Stop queued for delivery when iCS returns.
 Uncertain lifecycle reports still require reconciliation. Stops recovered from charger history must first be
-acknowledged by iCS. Restart recovery follows its own lifecycle checks before the service can admit a new Start.
+acknowledged by iCS. After a charger reconnect or proxy restart, recovery waits for any pending Start or Stop
+reports to be acknowledged before admitting another owner Start.
 
 Sessions started under this local authorization stay in the proxy journal with their charger reports and are
 available through the proxy's history, flagged as `local_only`. Their energy totals are available there.
