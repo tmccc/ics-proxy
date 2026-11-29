@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0-rc6
+
 - Let an offline owner Start proceed while an exact Stop for a verified closed, vendor-mapped session awaits iCS.
 
 ## 0.3.0-rc5
