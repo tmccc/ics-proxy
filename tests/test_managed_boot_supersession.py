@@ -18,13 +18,37 @@ from ics_proxy_core.engine.native_faults import MEASURED_FAULT, STATION_CEILING_
 from tests.charge_rig import positive_flow
 from tests.current_rig import commissioned
 from tests.handover_helpers import crash
-from tests.managed_rig import healthy, managed_bench, managed_session
+from tests.managed_rig import healthy, introduced, managed_bench, managed_session
 from tests.native_peer_failures import InterruptedNativePeer
 from tests.prototype_rig import BOOT, START
 from tests.runtime_rig import until
 from tests.tls_support import tls as tls
 
 pytestmark = pytest.mark.asyncio
+
+
+async def test_commissioning_waits_for_a_delayed_boot_reply(tmp_path, tls, unused_tcp_port, monkeypatch):
+    async with managed_bench(tmp_path, tls, unused_tcp_port) as rig:
+        session = managed_session(rig)
+        original_sender = session.runtime._sender
+        token = "slow-first-boot"
+
+        def delayed_sender(connection):
+            send = original_sender(connection)
+
+            async def delayed_send(raw):
+                # Keep the genuine Boot response on its socket and delay only its delivery.
+                if decode(raw)[:2] == [3, token]:
+                    await asyncio.sleep(2.2)
+                await send(raw)
+
+            return delayed_send
+
+        monkeypatch.setattr(session.runtime, "_sender", delayed_sender)
+        await session.start()
+        rig.route_to_trial()
+        async with rig.charger(session) as charger:
+            await introduced(rig, session, charger, token)
 
 
 # Intent: a committed Start can be repeated across an identical Boot before new ceiling verification.

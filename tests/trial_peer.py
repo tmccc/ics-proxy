@@ -153,7 +153,10 @@ class Bench:
         future: asyncio.Future[list[Any]] = asyncio.get_running_loop().create_future()
         self.replies[token] = future
         await charger.send(build_call(token, action, payload))
-        answer = await asyncio.wait_for(future, 2)
+        # Trial Boot writes to the journal before its five-second send budget starts.
+        # Allow time for that write and loopback delivery on a busy test runner.
+        reply_timeout = 8 if action == "BootNotification" else 2
+        answer = await asyncio.wait_for(future, reply_timeout)
         if answer[0] == 3 and action == "StartTransaction":
             self.firmware.active = answer[2]["transactionId"]
             if not any(row["transactionId"] == self.firmware.active for row in self.history):
