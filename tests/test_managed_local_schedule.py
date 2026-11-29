@@ -26,7 +26,7 @@ from tests.native_schedule_support import ORIGINAL_PLAN, ZONE, SchedulePeer, Sch
 from tests.prototype_rig import BOOT, START
 from tests.runtime_rig import until
 from tests.test_managed_offline_owner import OWNER_TAG
-from tests.test_managed_vendor_catchup import CatchupBench
+from tests.test_managed_vendor_catchup import CatchupBench, begin_scheduled_charge
 from tests.tls_support import tls as tls
 
 NATIVE_TAG = ORIGINAL_PLAN["idTag"]
@@ -154,6 +154,88 @@ async def test_outage_schedule_requires_explicit_timezone(tmp_path, tls, unused_
             await c.charging.settle()
             assert [frame[3] for frame in starts(rig)] == [{"connectorId": 1, "idTag": OWNER_TAG}]
             assert j.get(LOCAL_SCHEDULE_OCCURRENCE) is None
+
+
+# Intent: an undelivered Stop for a verified closed vendor session does not block the overnight Start.
+# Why: the new owner session still needs its own cutoff before current, and the original Stop remains owed.
+async def test_offline_schedule_starts_with_exact_queued_stop(tmp_path, tls, unused_tcp_port, monkeypatch):
+    clock = simulate_schedule_clock(monkeypatch)
+    async with managed_bench(
+        tmp_path, tls, unused_tcp_port, native_peer=SchedulePeer, bench_type=CatchupBench, time_zone=ZONE.key
+    ) as rig:
+        rig.prepared.config = replace(rig.prepared.config, owner_start_tag=OWNER_TAG, owner_schedule_timezone=ZONE.key)
+        async with connection(rig, "queued-stop-overnight", online=True) as test:
+            c, j, bench = test.controller, test.session.journal, rig.bench
+            await healthy(c)
+            previous, start, _, ended = await begin_scheduled_charge(SimpleNamespace(rig=rig, socket=test.charger), 0)
+            await until(lambda: j.vendor_id(previous) is not None and j.next_delivery() is None)
+            await bench.vendor_outage()
+            await until(lambda: not test.session.runtime.vendor_registered)
+
+            rig.peer.permission_enabled, rig.peer.plan_session = False, None
+            bench.cp, bench.connection = "B", "Plug"
+            stop = {"transactionId": previous, "timestamp": ended.isoformat(), "meterStop": start["meterStart"]}
+            assert (await bench.call(test.charger, uuid.uuid4().hex, "StopTransaction", stop))[0] == 3
+            await status(test, lambda value: value.get("charging_session_open") is False and value.get("power_w") == 0)
+            assert j.active() is None and j.vendor_id(previous) is not None
+            assert j.outcomes.stop_report_closed(previous)
+            queued = j.next_delivery()
+            assert queued is not None and (queued.action, queued.transaction, queued.state) == (
+                "StopTransaction",
+                previous,
+                "queued",
+            )
+            assert j.db.execute("SELECT count(*) FROM outbox").fetchone()[0] == 1 and not starts(rig)
+
+            firmware = bench.firmware
+            original_answer = firmware.answer
+            timers = []
+
+            # The independent charger accepts only a timer for its exact open transaction under the zero hold.
+            def answer_cutoff(action, payload):
+                if action == "DataTransfer" and payload.get("messageId") == "delayStop":
+                    timer = json.loads(payload["data"])
+                    assert timer["transactionId"] == firmware.active
+                    assert firmware.effective_limit() == firmware.current == 0
+                    timers.append(timer)
+                    return {"status": "Accepted", "data": ""}
+                if action == "SetChargingProfile":
+                    period = payload["csChargingProfiles"]["chargingSchedule"]["chargingSchedulePeriod"][0]
+                    if period["limit"] > 0:
+                        assert (
+                            timers
+                            and j.get(LOCAL_SCHEDULE_OCCURRENCE)["charger_cutoff_armed"]["local"] == firmware.active
+                        )
+                return original_answer(action, payload)
+
+            monkeypatch.setattr(firmware, "answer", answer_cutoff)
+            clock.now = MIDNIGHT
+            await status(test, lambda _: bool(starts(rig)))
+            assert [frame[3] for frame in starts(rig)] == [{"connectorId": 1, "idTag": OWNER_TAG}]
+            assert firmware.effective_limit() == 0
+
+            report = START | {
+                "idTag": OWNER_TAG,
+                "timestamp": datetime.fromtimestamp(clock.now, UTC).isoformat(),
+                "meterStart": stop["meterStop"],
+            }
+            approved = await bench.call(test.charger, uuid.uuid4().hex, "Authorize", {"idTag": OWNER_TAG})
+            assert approved[2]["idTagInfo"]["status"] == "Accepted"
+            opened = await bench.call(test.charger, uuid.uuid4().hex, "StartTransaction", report)
+            assert opened[0] == 3 and opened[2]["idTagInfo"]["status"] == "Accepted"
+            local = opened[2]["transactionId"]
+            rig.peer.paused, rig.peer.permission_enabled = False, True
+            bench.cp, bench.connection = "C", "Charging"
+            firmware.requested_current = 32
+            await status(test, lambda value: (value.get("power_w") or 0) > 0)
+
+            (timer,) = timers
+            assert timer["transactionId"] == local != previous
+            assert datetime.fromisoformat(timer["stopTime"]).timestamp() == MIDNIGHT + 6 * 3600 - 1
+            assert j.is_owner_session(local) and j.vendor_id(local) is None
+            assert not test.session.runtime.vendor_registered
+            assert j.next_delivery() == queued
+            assert j.db.execute("SELECT count(*) FROM outbox").fetchone()[0] == 1
 
 
 # Intent: a clean automatic outage Pause allows exactly one local session for the saved recurring plan.

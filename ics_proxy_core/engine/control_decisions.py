@@ -85,7 +85,7 @@ from .start_handoff import (
     StartHandoffContext,
     StartPublication,
 )
-from .start_policy import ACTIVE, owner_tag_separate, start_refusal
+from .start_policy import ACTIVE, owner_start_can_defer_stops, owner_tag_separate, start_refusal
 from .start_settlement import RetirementCandidate, StartFailureAction, StartFailureFacts, settle_start
 from .stop_settlement import StopPredecessors, predecessor_stop_reply
 from .store import RecoveryRequiredError, StationZeroStorageError, encoded, fingerprint
@@ -387,11 +387,17 @@ class ControlDecisions:
 
     # Keep resource observations and their zero verdict together.
     def release_zero_decision(
-        self, controller: ManagedController, native: HandoverEvidence, allow_offline: bool, continuing_local: int | None
+        self,
+        controller: ManagedController,
+        native: HandoverEvidence,
+        continuing_local: int | None,
+        *,
+        start_lease: ChargeLease | None = None,
     ) -> GateDecision:
         from .trial_rollback import lifecycle_decision
 
         s, g, j = controller.session, controller.session.gateway, self.journal
+        allow_offline = start_lease is not None and start_lease.normal and controller.charging.lease is start_lease
         controller.native.require(native)
         decision = readiness_decision(native, continuing_local is None, controller.native.allow_unplugged)
         if isinstance(decision, Pending):
@@ -415,7 +421,13 @@ class ControlDecisions:
             )
             if isinstance(decision, Pending):
                 return decision
-        pending_delivery = pending_stop or (not allow_offline and awaiting_observations(j))
+        defer_stop = (
+            pending_stop
+            and allow_offline
+            and start_lease is not None
+            and owner_start_can_defer_stops(controller.charging, start_lease.owner_start_tag)
+        )
+        pending_delivery = (pending_stop and not defer_stop) or (not allow_offline and awaiting_observations(j))
         refusal = self._release_zero_refusal(
             controller, present, allow_offline=allow_offline, pending_delivery=pending_delivery
         )
@@ -1430,6 +1442,16 @@ class ControlDecisions:
             raise DeniedError("managed test Start permission expired or was superseded")
         # Reconnection can revoke charging while the initial hold still verifies zero on its own ticket.
         c.local_schedule.require_lease(lease, finishing_initial_zero=stopping and lease.initial_zero_ticket is not None)
+        if (
+            not stopping
+            and lease.owner_start_tag is not None
+            and not ManagedFacts(c).cloud_queue_empty(lifecycle_only=True)
+        ):
+            receipt = j.starts.receipt()
+            issued = receipt.get("request_id") == lease.identifier and receipt.get("stage") in ("issued", "accepted")
+            # Once issued, the exact attempt still owns its report and settlement even if iCS reconnects.
+            if not issued and not owner_start_can_defer_stops(charging, lease.owner_start_tag):
+                raise DeniedError("owner Start awaits cloud lifecycle delivery")
 
     # Bind only the exact initial hold for the admitted lease on the current Boot.
     def bind_initial_start_zero(self, lease: ChargeLease) -> None:

@@ -20,6 +20,16 @@ def awaiting_observations(journal: Journal) -> bool:
 
 # Exact closed Stops and routine known observations can wait together for real cloud acknowledgements.
 def awaiting_known_stops(journal: Journal) -> bool:
+    return not awaiting_owner_start(journal) and _known_stops(journal, ("queued", "inflight"))
+
+
+# A recovered Stop still requires acknowledgement before the charger can open another session.
+def queued_known_stops(journal: Journal) -> bool:
+    return not journal.pending_recovered_cloud_stop() and _known_stops(journal, ("queued",))
+
+
+# Apply the same exact Stop and observation checks with the caller's allowed delivery states.
+def _known_stops(journal: Journal, accepted_states: tuple[str, ...]) -> bool:
     rows = journal.db.execute(
         "SELECT q.action,q.payload,q.local,q.state,t.stop,t.vendor FROM outbox q "
         "LEFT JOIN transactions t ON t.local=q.local ORDER BY q.seq"
@@ -27,14 +37,13 @@ def awaiting_known_stops(journal: Journal) -> bool:
     if (
         not rows
         or journal.active() is not None
-        or awaiting_owner_start(journal)
         or journal.outcomes.vendor_evidence().unfinished
         or journal.db.execute("SELECT 1 FROM mutations WHERE state!='confirmed' LIMIT 1").fetchone()
     ):
         return False
     stop_pending = False
     for action, payload, local, state, stop, vendor in rows:
-        if state not in ("queued", "inflight"):
+        if state not in accepted_states:
             return False
         if action in OBSERVATION_ACTIONS and (local is None or vendor is not None):
             continue

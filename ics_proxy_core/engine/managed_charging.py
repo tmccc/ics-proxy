@@ -266,7 +266,7 @@ class ManagedCharging:
                 while True:
                     self.guard(lease)
                     native = await c.native.read(closed=True)
-                    if not isinstance(c.zero_decision(native, allow_offline=lease.normal), Pending):
+                    if not isinstance(c.zero_decision(native, start_lease=lease), Pending):
                         break
                     await asyncio.sleep(0.1)
             if native.physical.connection != "Plug":

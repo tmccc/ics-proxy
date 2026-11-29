@@ -16,7 +16,7 @@ from .connection_scope import ControlScope, control_scope_matches, current_contr
 from .local_control import ControlSupersededError
 from .local_schedule import LocalSchedule
 from .local_schedule_cutoff import scheduled_cutoff_target
-from .managed_charging import ManagedCharging
+from .managed_charging import ChargeLease, ManagedCharging
 from .managed_current import ManagedCurrentLimits
 from .managed_current_recovery import capture_interrupted_collision
 from .managed_intent import RELEASE_PAUSE_ACK, ControlIntent, ManagedRequests
@@ -418,11 +418,15 @@ class ManagedController:
 
     # Verified zero and cloud/lifecycle prerequisites are independent from source and physical release effects.
     def zero_decision(
-        self, native: HandoverEvidence, *, allow_offline: bool = False, continuing_local: int | None = None
+        self,
+        native: HandoverEvidence,
+        *,
+        continuing_local: int | None = None,
+        start_lease: ChargeLease | None = None,
     ) -> GateDecision:
         return self.commands.decide(
             lambda: self.session.gateway.controls.decisions.release_zero_decision(
-                self, native, allow_offline, continuing_local
+                self, native, continuing_local, start_lease=start_lease
             )
         )
 

@@ -7,15 +7,19 @@ import uuid
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from ics_proxy_core import commands
 from ics_proxy_core.engine.auth_info import tag_key
+from ics_proxy_core.engine.managed_release_wait import queued_known_stops
+from ics_proxy_core.engine.store import Journal
 from ics_proxy_core.engine.trial_session import save_private
 from tests.managed_rig import starts
 from tests.native_schedule_support import SchedulePeer
 from tests.process_helpers import process_rig
 from tests.prototype_rig import START
 from tests.runtime_rig import until
-from tests.test_managed_vendor_catchup import CatchupBench
+from tests.test_managed_vendor_catchup import CatchupBench, ChargeReports, begin_scheduled_charge, check_vendor_charge
 from tests.tls_support import tls as tls
 
 OWNER_TAG = "HOUSEHOLD_LOCAL"
@@ -180,8 +184,9 @@ async def test_two_local_sessions_and_process_replacement_with_expired_vendor_ap
 
 # Intent: reconnect the vendor after the owner Start issues and before the lifecycle report arrives.
 # Why: the initial local approval and resulting session must retain the same command owner.
+@pytest.mark.parametrize("queued_stop", [False, True], ids=["clear", "queued-stop"])
 async def test_vendor_reconnect_before_owner_report_cannot_change_the_local_attempt(
-    tmp_path, tls, unused_tcp_port_factory, monkeypatch
+    tmp_path, tls, unused_tcp_port_factory, monkeypatch, queued_stop
 ):
     async with process_rig(
         tmp_path,
@@ -197,15 +202,62 @@ async def test_vendor_reconnect_before_owner_report_cannot_change_the_local_atte
         provision_local_start(child)
         await child.start()
         await child.status()
-        await child.rig.bench.vendor_outage()
+        bench, peer = child.rig.bench, child.rig.peer
+        previous = None
+        if queued_stop:
+            local, start, _, ended = await begin_scheduled_charge(child, 0)
+            await child.delivered(local)
+            previous = ChargeReports(
+                local,
+                start,
+                (),
+                {"transactionId": local, "timestamp": ended.isoformat(), "meterStop": start["meterStart"]},
+            )
+        await bench.vendor_outage()
+        await child.status(lambda value: value.get("cloud_connected") is False)
+        if previous is not None:
+            peer.permission_enabled, peer.plan_session = False, None
+            bench.cp, bench.connection = "B", "Plug"
+            reply = await bench.call(child.socket, uuid.uuid4().hex, "StopTransaction", previous.stop)
+            assert reply[0] == 3
+            (stop,) = child.durable()["outbox"]
+            assert (stop["action"], stop["state"], stop["local"]) == ("StopTransaction", "queued", previous.local)
+            assert json.loads(stop["payload"]) == previous.stop
         local, _, _, _ = await charge_locally(child, 0, 1, reconnect_before_report=True)
         row = next(row for row in child.durable()["transactions"] if row["local"] == local)
         assert row["vendor"] is None and row["stop"] is not None
+        if previous is not None:
+            await check_vendor_charge(child, previous)
+            assert [frame[1] for frame in bench.lifecycle_wires if frame[2] == "StopTransaction"] == [stop["token"]]
         assert not [
             wire
             for wire in child.rig.bench.calls
             if wire[0] == 2 and wire[2] in ("Authorize", "StartTransaction") and wire[3].get("idTag") == OWNER_TAG
         ]
+
+
+# Intent: accept only an exact queued Stop with an established vendor mapping.
+# Why: an offline owner Start must still wait when the earlier lifecycle requires reconciliation.
+@pytest.mark.parametrize("case", ["exact", "inflight", "rejected", "mismatched", "unmapped", "recovered", "start"])
+def test_offline_start_can_defer_only_known_queued_stops(tmp_path, case):
+    with closing(Journal(tmp_path / "state.db", "OFFLINE001")) as journal:
+        local = journal.start("start", START)["transactionId"]
+        delivery = journal.next_delivery()
+        assert delivery is not None
+        if case not in ("start", "unmapped"):
+            journal.mark_sent(delivery)
+            journal.acknowledge(delivery, {"transactionId": 9001, "idTagInfo": {"status": "Accepted"}})
+        elif case == "unmapped":
+            journal.db.execute("DELETE FROM outbox WHERE token=?", (delivery.token,))
+        stop = {"transactionId": local, "timestamp": START["timestamp"], "meterStop": START["meterStart"]}
+        journal.stop("stop", stop)
+        if case in ("inflight", "rejected"):
+            journal.db.execute("UPDATE outbox SET state=? WHERE action='StopTransaction'", (case,))
+        elif case == "mismatched":
+            journal.db.execute("UPDATE outbox SET payload='{}' WHERE action='StopTransaction'")
+        elif case == "recovered":
+            journal.put(f"malformed_stop:{local}", {"recovered": True})
+        assert queued_known_stops(journal) is (case == "exact")
 
 
 # Intent: deliver an exact charger rejection of an issued owner Start.

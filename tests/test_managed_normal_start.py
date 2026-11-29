@@ -8,6 +8,7 @@ import copy
 import ssl
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -17,16 +18,19 @@ from websockets.asyncio.client import connect
 from ics_proxy_core.engine.managed import ManagedController
 from ics_proxy_core.engine.managed_api import ManagementServer, ManagementSettings
 from ics_proxy_core.engine.policy import DeniedError
-from ics_proxy_core.engine.recovery_contracts import GateDecision
+from ics_proxy_core.engine.recovery_contracts import GateDecision, Guard
 from ics_proxy_core.engine.security import SecurityError
 from ics_proxy_core.engine.store import RecoveryRequiredError
 from ics_proxy_core.engine.trial_evidence import profile_projection
 from tests.charge_rig import ChargeRig, actual_stop, owner_rig, owner_start, positive_flow
 from tests.handover_helpers import crash
-from tests.managed_rig import healthy, introduced, managed_session, starts
+from tests.managed_rig import healthy, introduced, managed_bench, managed_session, starts
 from tests.management_peer import TOKEN, call
 from tests.prototype_rig import START
 from tests.runtime_rig import until
+from tests.test_managed_local_schedule import connection, status
+from tests.test_managed_offline_owner import OWNER_TAG
+from tests.test_managed_vendor_catchup import CatchupBench
 from tests.tls_support import tls as tls
 
 
@@ -395,6 +399,75 @@ async def test_newer_pause_preempts_regular_start(
                 assert test.controller.requests.receipt(returning)["state"] == "completed" and not starts(test.rig)
         finally:
             proceed.set()
+
+
+# Intent: a manual offline Start can defer an exact queued Stop only until iCS reconnects before dispatch.
+# Why: the old Stop must keep its real acknowledgement, without sending a new Start under stale outage authority.
+async def test_cloud_reconnect_revokes_offline_start_with_queued_stop(tmp_path, tls, unused_tcp_port, monkeypatch):
+    async with managed_bench(tmp_path, tls, unused_tcp_port, bench_type=CatchupBench) as rig:
+        rig.prepared.config = replace(rig.prepared.config, owner_start_tag=OWNER_TAG)
+        async with connection(rig, "queued-stop-manual-reconnect", online=True) as test:
+            controller, journal, bench = test.controller, test.session.journal, rig.bench
+            await healthy(controller)
+            local = await positive_flow(test, "daily")
+            vendor = journal.vendor_id(local)
+            assert vendor is not None
+            await bench.vendor_outage()
+            await until(lambda: not test.session.runtime.vendor_registered)
+
+            rig.peer.permission_enabled, rig.peer.plan_session = False, None
+            bench.cp, bench.connection = "B", "Plug"
+            report = {"transactionId": local, "timestamp": "2026-01-01T00:01:00Z", "meterStop": 1100}
+            assert (await bench.call(test.charger, uuid.uuid4().hex, "StopTransaction", report))[0] == 3
+            queued = journal.next_delivery()
+            assert queued is not None and (queued.action, queued.state, queued.payload) == (
+                "StopTransaction",
+                "queued",
+                report,
+            )
+            await status(test, lambda value: value.get("charging_session_open") is False and value.get("power_w") == 0)
+            assert journal.outcomes.stop_report_closed(local) and not starts(rig)
+
+            entered, proceed = asyncio.Event(), asyncio.Event()
+            validate = test.session.gateway.charger.validate_send
+            assert validate is not None
+
+            # Hold the completed native validation before the outgoing gate rechecks the Start and sends it.
+            async def delayed_validate(action: str, payload: dict[str, Any]) -> Guard | GateDecision | None:
+                validated = await validate(action, payload)
+                if action == "RemoteStartTransaction":
+                    entered.set()
+                    await proceed.wait()
+                return validated
+
+            monkeypatch.setattr(test.session.gateway.charger, "validate_send", delayed_validate)
+            identifier = uuid.uuid4().hex
+            controller.command(identifier, "start", controller.requests.intent().revision)
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                assert journal.next_delivery() == queued and not starts(rig)
+                bench.hold_stop = report["timestamp"]
+                bench.vendor_available = True
+                await asyncio.wait_for(bench.stop_waiting.wait(), 5)
+                assert test.session.runtime.vendor_registered
+                assert journal.next_delivery() == replace(queued, state="inflight")
+
+                proceed.set()
+                await asyncio.wait_for(controller.charging.settle(), 5)
+                assert not starts(rig)
+                assert controller.requests.receipt(identifier)["state"] != "completed"
+                assert journal.starts.receipt()["stage"] == "unsent"
+                assert journal.active() is None and bench.firmware.effective_limit() == 0
+                assert journal.next_delivery() == replace(queued, state="inflight")
+            finally:
+                proceed.set()
+                bench.release_stop.set()
+
+            await until(lambda: journal.next_delivery() is None)
+            assert [frame for frame in bench.calls if frame[:1] == [2] and frame[1] == queued.token] == [
+                [2, queued.token, "StopTransaction", report | {"transactionId": vendor}]
+            ]
+            assert not starts(rig)
 
 
 # Intent: spontaneous car/session closure completes normal charging while retaining app/schedule authority.

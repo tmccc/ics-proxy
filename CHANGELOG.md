@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Let an offline owner Start proceed while an exact Stop for a verified closed, vendor-mapped session awaits iCS.
+
 ## 0.3.0-rc5
 
 - Leave time for clock sampling differences when arming the charger-side overnight cutoff.

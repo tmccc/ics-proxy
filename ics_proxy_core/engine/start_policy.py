@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from .connection_scope import control_scope_matches
 from .managed_facts import ManagedFacts
+from .managed_release_wait import queued_known_stops
 from .policy import DeniedError
 
 if TYPE_CHECKING:
@@ -22,6 +23,18 @@ ACTIVE = frozenset({"armed", "starting", "awaiting_power", "charging", "running"
 def offline_owner_tag(charging: ManagedCharging) -> str | None:
     session = charging.controller.session
     return None if session.runtime.vendor_registered else session.gateway.policy.owner_start_tag
+
+
+# Let only an offline Start using the dedicated owner identity defer known Stop delivery.
+def owner_start_can_defer_stops(charging: ManagedCharging, tag: str | None) -> bool:
+    session = charging.controller.session
+    return (
+        tag is not None
+        and offline_owner_tag(charging) == tag
+        and not session.runtime.status.delivery_blocked
+        and not session.gateway.vendor._pending
+        and queued_known_stops(charging.journal)
+    )
 
 
 # A dedicated owner identity must stay separate from every saved native plan.
@@ -124,7 +137,7 @@ def start_refusal(
         return "transaction_open"
     if j.get("vendor_start_grant"):
         return "vendor_start_pending"
-    if not facts.cloud_queue_empty(lifecycle_only=normal):
+    if not facts.cloud_queue_empty(lifecycle_only=normal) and not owner_start_can_defer_stops(charging, owner_tag):
         return "cloud_delivery_pending"
     if not facts.mutations_confirmed():
         return "mutation_unconfirmed"
