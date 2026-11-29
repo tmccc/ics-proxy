@@ -48,6 +48,9 @@ class LostVendorReply:
     async def __aiter__(self):
         async for raw in self.connection:
             frame = decode(raw)
+            if self.bench.ignore_boot and frame[0] == 2 and frame[2] == "BootNotification":
+                self.bench.unanswered_boot = frame[1]
+                continue
             if frame[0] == 2 and frame[2] == "StartTransaction" and frame[3]["timestamp"] == self.bench.drop_start:
                 # This Start reaches the vendor transport but never enters the independent vendor ledger.
                 self.bench.drop_start = None
@@ -85,6 +88,8 @@ class CatchupBench(StartReplyBench):
     def __init__(self):
         super().__init__()
         self.vendor_available = True
+        self.ignore_boot = False
+        self.unanswered_boot = None
         self.refused = asyncio.Event()
         self.interrupted = asyncio.Event()
         self.interrupt = None
@@ -107,6 +112,12 @@ class CatchupBench(StartReplyBench):
         self.vendor_available = False
         await self.cloud.connection.close(code=1011)
         await asyncio.wait_for(self.refused.wait(), 12)
+
+    # Reopen the socket and observe a real Boot call without acknowledging registration.
+    async def resume_with_silent_boot(self):
+        self.ignore_boot = True
+        self.vendor_available = True
+        await until(lambda: self.unanswered_boot is not None)
 
 
 @dataclass(frozen=True)

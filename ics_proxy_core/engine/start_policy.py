@@ -32,7 +32,7 @@ def owner_start_can_defer_stops(charging: ManagedCharging, tag: str | None) -> b
         tag is not None
         and offline_owner_tag(charging) == tag
         and not session.runtime.status.delivery_blocked
-        and not session.gateway.vendor._pending
+        and not session.gateway.vendor_call_blocks_owner_start()
         and queued_known_stops(charging.journal)
     )
 

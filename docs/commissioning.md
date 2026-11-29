@@ -102,6 +102,8 @@ control follow their existing authorization and recovery rules.
 A pending iCS acknowledgement for an exact queued Stop can coexist with a manual or overnight owner Start
 while iCS is unavailable. The earlier charge must be closed on the charger and in the journal, with an
 established iCS transaction number. The proxy keeps the original Stop queued for delivery when iCS returns.
+An iCS connection awaiting its Boot reply still counts as unavailable for this exception. If iCS completes
+registration before the proxy sends the owner Start, the proxy waits for the queued Stop's acknowledgement.
 Uncertain lifecycle reports still require reconciliation. Stops recovered from charger history must first be
 acknowledged by iCS. After a charger reconnect or proxy restart, recovery waits for any pending Start or Stop
 reports to be acknowledged before admitting another owner Start.

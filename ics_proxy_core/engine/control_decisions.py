@@ -433,7 +433,7 @@ class ControlDecisions:
         )
         if refusal is not None:
             return Pending(Prerequisite.ZERO_PROOF, refusal)
-        if pending_delivery or g.vendor._pending:
+        if pending_delivery or (not defer_stop and g.vendor._pending):
             # The original Return can wait without claiming a release or dispatching a positive ceiling.
             return Pending(Prerequisite.CLOUD_ACK, "shared control awaits the current cloud acknowledgement")
         return ALLOW

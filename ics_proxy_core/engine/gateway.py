@@ -201,6 +201,7 @@ class Gateway:
         self._vendor_ready = False
         self.vendor_interval = DEFAULT_VENDOR_INTERVAL
         self.vendor_registration = "disconnected"
+        self._vendor_boot_wire: str | None = None
         self._boot_retry_at = 0.0
         self._charger_epoch = 0
         self._boot_charger_epoch = -1
@@ -1454,6 +1455,10 @@ class Gateway:
     async def release(self, acknowledge_uncertainty: bool = False) -> None:
         await self.controls.release(acknowledge_uncertainty)
 
+    # An unanswered introduction cannot carry an authorization or a lifecycle acknowledgement.
+    def vendor_call_blocks_owner_start(self) -> bool:
+        return self.vendor.has_pending_calls(ignore_unanswered=self._vendor_boot_wire)
+
     # Introduce the virtual charge point once per cloud connection without blocking the local receiver.
     async def _ensure_vendor_boot(self) -> None:
         epoch = self._vendor_epoch
@@ -1467,10 +1472,15 @@ class Gateway:
             boot = self.journal.get("boot")
             if boot is None:
                 raise UnavailableError("charger has not introduced itself")
-            answer = await self.vendor.call(
-                "BootNotification", boot, priority=5, check=lambda: self._require_epoch("vendor", epoch)
-            )
-            self.decide(lambda: self._accept_vendor_boot(epoch, answer))
+            wire = "v-" + uuid.uuid4().hex
+            self._vendor_boot_wire = wire
+            try:
+                answer = await self.vendor.call(
+                    "BootNotification", boot, priority=5, check=lambda: self._require_epoch("vendor", epoch), token=wire
+                )
+                self.decide(lambda: self._accept_vendor_boot(epoch, answer))
+            finally:
+                self._vendor_boot_wire = None
 
     # Confirm registration against the same vendor connection that sent the request.
     def _accept_vendor_boot(self, epoch: int, answer: Frame) -> None:

@@ -296,6 +296,10 @@ class Peer:
     def has_pending_call(self, wire: str | None) -> bool:
         return wire is not None and wire in self._pending
 
+    # A particular unanswered call can be irrelevant to a decision that still waits for every other reply.
+    def has_pending_calls(self, *, ignore_unanswered: str | None = None) -> bool:
+        return any(wire != ignore_unanswered or reply.done() for wire, reply in self._pending.items())
+
     # Only dispatched calls with a receiver can still record a reply, including after their caller times out.
     def reply_windows(self) -> tuple[str, ...]:
         return (*self._receivers, *self._late_receivers)

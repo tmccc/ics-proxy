@@ -158,7 +158,8 @@ async def test_outage_schedule_requires_explicit_timezone(tmp_path, tls, unused_
 
 # Intent: an undelivered Stop for a verified closed vendor session does not block the overnight Start.
 # Why: the new owner session still needs its own cutoff before current, and the original Stop remains owed.
-async def test_offline_schedule_starts_with_exact_queued_stop(tmp_path, tls, unused_tcp_port, monkeypatch):
+@pytest.mark.parametrize("silent_boot", [False, True], ids=["disconnected", "boot-unanswered"])
+async def test_offline_schedule_starts_with_exact_queued_stop(tmp_path, tls, unused_tcp_port, monkeypatch, silent_boot):
     clock = simulate_schedule_clock(monkeypatch)
     async with managed_bench(
         tmp_path, tls, unused_tcp_port, native_peer=SchedulePeer, bench_type=CatchupBench, time_zone=ZONE.key
@@ -209,8 +210,16 @@ async def test_offline_schedule_starts_with_exact_queued_stop(tmp_path, tls, unu
                 return original_answer(action, payload)
 
             monkeypatch.setattr(firmware, "answer", answer_cutoff)
+            vendor_peer = test.session.gateway.vendor
+            if silent_boot:
+                await bench.resume_with_silent_boot()
+                assert vendor_peer.has_pending_call(bench.unanswered_boot)
+                assert not test.session.runtime.vendor_registered and j.next_delivery() == queued
+
             clock.now = MIDNIGHT
             await status(test, lambda _: bool(starts(rig)))
+            if silent_boot:
+                assert vendor_peer.has_pending_call(bench.unanswered_boot)
             assert [frame[3] for frame in starts(rig)] == [{"connectorId": 1, "idTag": OWNER_TAG}]
             assert firmware.effective_limit() == 0
 

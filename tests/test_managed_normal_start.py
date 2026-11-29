@@ -401,9 +401,12 @@ async def test_newer_pause_preempts_regular_start(
             proceed.set()
 
 
-# Intent: a manual offline Start can defer an exact queued Stop only until iCS reconnects before dispatch.
-# Why: the old Stop must keep its real acknowledgement, without sending a new Start under stale outage authority.
-async def test_cloud_reconnect_revokes_offline_start_with_queued_stop(tmp_path, tls, unused_tcp_port, monkeypatch):
+# Intent: a manual offline Start can defer an exact queued Stop until iCS accepts registration before dispatch.
+# Why: an unanswered Boot cannot settle the old Stop, but accepting Boot lets iCS take delivery.
+@pytest.mark.parametrize("silent_boot", [False, True], ids=["boot-accepted", "boot-unanswered"])
+async def test_vendor_registration_gates_offline_start_with_queued_stop(
+    tmp_path, tls, unused_tcp_port, monkeypatch, silent_boot
+):
     async with managed_bench(tmp_path, tls, unused_tcp_port, bench_type=CatchupBench) as rig:
         rig.prepared.config = replace(rig.prepared.config, owner_start_tag=OWNER_TAG)
         async with connection(rig, "queued-stop-manual-reconnect", online=True) as test:
@@ -446,6 +449,18 @@ async def test_cloud_reconnect_revokes_offline_start_with_queued_stop(tmp_path, 
             try:
                 await asyncio.wait_for(entered.wait(), 5)
                 assert journal.next_delivery() == queued and not starts(rig)
+                if silent_boot:
+                    await bench.resume_with_silent_boot()
+                    vendor_peer = test.session.gateway.vendor
+                    assert vendor_peer.has_pending_call(bench.unanswered_boot)
+                    assert not test.session.runtime.vendor_registered
+                    proceed.set()
+                    await until(lambda: bool(starts(rig)))
+                    assert vendor_peer.has_pending_call(bench.unanswered_boot)
+                    assert [frame[3] for frame in starts(rig)] == [{"connectorId": 1, "idTag": OWNER_TAG}]
+                    assert journal.next_delivery() == queued
+                    return
+
                 bench.hold_stop = report["timestamp"]
                 bench.vendor_available = True
                 await asyncio.wait_for(bench.stop_waiting.wait(), 5)

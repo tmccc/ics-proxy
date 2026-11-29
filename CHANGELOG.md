@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.3.0-rc8
+
+- Keep manual and overnight owner Starts available with an exact queued Stop while iCS has yet to answer Boot.
+
 ## 0.3.0-rc7
 
 - Keep the next overnight window available when cutoff cancels an unsent Start and an exact earlier Stop is still queued.
