@@ -27,17 +27,20 @@ from tests.tls_support import tls as tls
 pytestmark = pytest.mark.asyncio
 
 
+# Intent: complete managed introduction when a genuine Boot reply takes more than two seconds.
+# Why: the simulated charger must allow a reply that is still within the gateway's send deadline.
 async def test_commissioning_waits_for_a_delayed_boot_reply(tmp_path, tls, unused_tcp_port, monkeypatch):
     async with managed_bench(tmp_path, tls, unused_tcp_port) as rig:
         session = managed_session(rig)
         original_sender = session.runtime._sender
         token = "slow-first-boot"
 
+        # Wrap the actual sender for each connection so the reply still uses real TLS.
         def delayed_sender(connection):
             send = original_sender(connection)
 
+            # Delay only the reply correlated with this test's Boot.
             async def delayed_send(raw):
-                # Keep the genuine Boot response on its socket and delay only its delivery.
                 if decode(raw)[:2] == [3, token]:
                     await asyncio.sleep(2.2)
                 await send(raw)
