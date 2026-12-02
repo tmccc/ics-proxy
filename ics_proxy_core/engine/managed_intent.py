@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 import time
@@ -222,7 +223,8 @@ def resolved_timed_starts(
         or not isinstance(repaired_at, (int, float))
         or isinstance(fault_at, bool)
         or isinstance(repaired_at, bool)
-        or not 0 < fault_at <= repaired_at <= time.time() + 2
+        or not math.isfinite(repaired_at)
+        or not 0 < fault_at <= repaired_at
         or prior.revision >= revision
     ):
         return frozenset()

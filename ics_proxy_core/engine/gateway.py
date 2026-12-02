@@ -92,7 +92,7 @@ class MalformedCallError(DeniedError):
 # Reject malformed or non-finite input before handing it to the upstream frame vocabulary.
 def decode(raw: str | bytes) -> Frame:
     if not isinstance(raw, str):
-        raise DeniedError("frame must be text")
+        raise UnreadableFrameError("frame must be text")
     try:
         if len(raw.encode()) > 131072:
             raise DeniedError("frame must be bounded text")
@@ -107,7 +107,7 @@ def decode(raw: str | bytes) -> Frame:
         or not isinstance(frame[1], str)
         or not 1 <= len(frame[1]) <= 36
     ):
-        raise DeniedError("invalid frame identifier")
+        raise UnreadableFrameError("invalid frame identifier")
     try:
         frame[1].encode("utf-8")
     except UnicodeEncodeError:
@@ -118,16 +118,14 @@ def decode(raw: str | bytes) -> Frame:
         raise MalformedCallError(frame[1])
     if frame[0] == 3 and len(frame) == 3 and isinstance(frame[2], dict):
         return frame
-    if (
-        frame[0] == 4
-        and len(frame) == 5
-        and all(isinstance(frame[i], str) for i in (2, 3))
-        and isinstance(frame[4], dict)
-    ):
-        return frame
+    if frame[0] == 4 and len(frame) in (4, 5) and all(isinstance(frame[i], str) for i in (2, 3)):
+        if len(frame) == 4:
+            return [*frame, {}]
+        if isinstance(frame[4], dict):
+            return frame
     if frame[0] in (3, 4):
         raise MalformedReplyError("invalid reply shape")
-    raise DeniedError("invalid frame shape")
+    raise UnreadableFrameError("invalid frame shape")
 
 
 # Validate timestamps without confusing a replayed event with a current observation.

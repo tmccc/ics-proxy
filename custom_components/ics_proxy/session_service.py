@@ -18,27 +18,36 @@ WALL_STEP_TOLERANCE = 0.5
 # A response belongs to this exact command. The client reads its receipt and never repeats the write.
 def register_session_service(hass: HomeAssistant) -> None:
     first_wall, first_elapsed = proxy_coordinator.frame_clock()
-    reject_through = int(first_wall)
+    legacy_reject_through = int(first_wall)
+    clock_boundary = first_elapsed
     wall_offset = first_wall - first_elapsed
 
-    # An observed step makes frame epochs through either wall-clock reading ambiguous.
-    def frame_is_current(epoch: int, coordinator: ProxyCoordinator, owner: str | None) -> bool:
-        nonlocal reject_through, wall_offset
+    # Generation-bound taps can recover in the new clock domain after an old offer is retired.
+    def frame_is_current(
+        epoch: int, coordinator: ProxyCoordinator, owner: str | None, *, generation_bound: bool
+    ) -> bool:
+        nonlocal legacy_reject_through, clock_boundary, wall_offset
         wall, elapsed = proxy_coordinator.frame_clock()
         offset = wall - elapsed
         if abs(offset - wall_offset) > WALL_STEP_TOLERANCE:
-            reject_through = max(reject_through, int(wall), int(elapsed + wall_offset))
+            legacy_reject_through = max(legacy_reject_through, int(wall), int(elapsed + wall_offset))
+            clock_boundary = elapsed
             wall_offset = offset
+            coordinator.session_offers.clock_changed()
         else:
             wall_offset = max(wall_offset, offset)
         if owner is None or owner != coordinator.management_owner or coordinator.frame_activation is None:
             return False
         activated_wall, activated_elapsed = coordinator.frame_activation
-        # A clock adjustment can occur while the replacement entry is loading.
-        activated_through = int(max(activated_wall, activated_elapsed + wall_offset))
+        reject_through = int(max(activated_elapsed, clock_boundary) + wall_offset)
+        if activated_elapsed >= clock_boundary:
+            reject_through = max(reject_through, int(activated_wall))
+        if not generation_bound:
+            # Legacy taps have no generation to disambiguate frames from either clock reading.
+            reject_through = max(reject_through, legacy_reject_through, int(activated_wall))
         return (
             type(epoch) is int
-            and epoch > max(reject_through, activated_through)
+            and epoch > reject_through
             and epoch <= wall
             and elapsed + wall_offset - epoch < FRAME_MAX_AGE
         )
@@ -63,16 +72,18 @@ def register_session_service(hass: HomeAssistant) -> None:
         if include_reference:
             response["request_reference"] = None
         frame_epoch = call.data.get("rendered_at_epoch", call.data.get("canvas_rendered_at_epoch"))
+        generation = call.data.get("command_generation", call.data.get("canvas_generation"))
         coordinator = active_coordinator()
         if coordinator is None:
             return response
         owner = coordinator.management_owner if frame_epoch is not None else None
-        if frame_epoch is not None and not frame_is_current(frame_epoch, coordinator, owner):
+        if frame_epoch is not None and not frame_is_current(
+            frame_epoch, coordinator, owner, generation_bound=generation is not None
+        ):
             return response
         action = call.data["action"]
         target = call.data.get("target")
         requested_revision = call.data.get("revision")
-        generation = call.data.get("command_generation", call.data.get("canvas_generation"))
         claim = None
         if generation is not None:
             if frame_epoch is None or target is not None or requested_revision is not None:
@@ -119,8 +130,8 @@ def register_session_service(hass: HomeAssistant) -> None:
         # The frame or its current control can expire while Home Assistant opens the management connection.
         def require_current_frame() -> None:
             if (
-                not frame_is_current(frame_epoch, coordinator, owner)
-                or active_coordinator() is not coordinator
+                active_coordinator() is not coordinator
+                or not frame_is_current(frame_epoch, coordinator, owner, generation_bound=claim is not None)
                 or not (coordinator.session_offers.owns(claim) if claim is not None else request_is_current())
             ):
                 raise ProxyError("The display request is no longer current")

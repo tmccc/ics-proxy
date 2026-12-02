@@ -584,16 +584,19 @@ async def test_lost_pause_reply_does_not_retry_control(actual_hass, peer, drop_r
 # Intent: a temporary receipt refusal can recover whether the original Pause reply arrived or was lost.
 # Why: the safe follow-up is another read of the same request, never a second charger command.
 @pytest.mark.parametrize("drop_reply", [False, True])
-@pytest.mark.parametrize("failure", ["not-ready", "socket-close"])
+@pytest.mark.parametrize("failure", ["not-ready", "correlated-not-ready", "socket-close"])
 async def test_temporary_pause_receipt_failure_retries_only_the_read(actual_hass, peer, drop_reply, failure):
     await setup(actual_hass, peer)
     peer["lose_reply"] = drop_reply
     peer["pending_receipt"] = True
 
     # The original Pause still settles. Refuse just the first read of its saved result.
-    def first_read_unavailable(command, _request, _result):
+    def first_read_unavailable(command, request, _result):
         if command == "receipt" and peer["commands"].count("receipt") == 1:
-            return json.dumps({"ok": False, "error": "not_ready"})
+            error = {"ok": False, "error": "not_ready"}
+            if failure == "correlated-not-ready":
+                error["id"] = request["id"]
+            return json.dumps(error)
         return None
 
     if failure == "socket-close":

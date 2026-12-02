@@ -9,6 +9,10 @@
 - Recover interrupted native audits with fresh closed-zero proof and show when an unresolved vendor Start grant has expired.
 - Leave time to verify an accepted normal Start, and keep verified zero recoverable after an unsent Return or an expired source reading.
 - Use a bounded synchronized clock holdover in charger replies and report composite schedules outside present coverage.
+- Keep malformed OCPP envelopes and vendor Boot requests from interrupting charger supervision.
+- Preserve precise Stop reply evidence and bind coalesced local Stops to their original transaction and proof.
+- Keep owner controls responsive through management errors and display clock steps, and supervise completed service polls.
+- Check release provenance, tags and translations in CI, and require confirmation before installing the Home Assistant client.
 
 ## 0.3.0-rc8
 

@@ -25,9 +25,8 @@ from tools.qualification_snapshot import freeze
 deploy = load_tool("deploy_ha")
 
 
-# Intent: an unchecked archive with untracked component code carries a dirty build stamp.
-# Why: the printed commit alone cannot reproduce additions that are outside Git.
-def test_unchecked_archive_marks_untracked_component_code_dirty(tmp_path, monkeypatch) -> None:
+# Intent: an unchecked archive excludes untracked code and marks local changes to files it actually ships.
+def test_unchecked_archive_only_packages_tracked_component_files(tmp_path, monkeypatch) -> None:
     integration = Path("custom_components/ics_proxy")
     repo = project(tmp_path / "repo", {str(integration / "__init__.py"): "VALUE = 1\n", ".gitignore": "*.pyc\nBUILD\n"})
     monkeypatch.setattr(deploy, "ROOT", repo)
@@ -41,7 +40,13 @@ def test_unchecked_archive_marks_untracked_component_code_dirty(tmp_path, monkey
 
     (repo / integration / "addition.py").write_text("VALUE = 2\n")
     _, bundle, expected = deploy.prepare_archive(integration, tmp_path, skip_checks=True, collection_executors=None)
-    assert set(expected) == {"__init__.py", "addition.py", "BUILD"}
+    assert set(expected) == {"__init__.py", "BUILD"}
+    with tarfile.open(fileobj=io.BytesIO(bundle)) as archive:
+        assert archive.extractfile("BUILD").read().decode() == build + "\n"
+
+    (repo / integration / "__init__.py").write_text("VALUE = 3\n")
+    _, bundle, expected = deploy.prepare_archive(integration, tmp_path, skip_checks=True, collection_executors=None)
+    assert set(expected) == {"__init__.py", "BUILD"}
     with tarfile.open(fileobj=io.BytesIO(bundle)) as archive:
         assert archive.extractfile("BUILD").read().decode() == build + "+dirty\n"
 
@@ -157,6 +162,21 @@ def test_checked_deployment_packages_only_the_pinned_snapshot(tmp_path, monkeypa
         return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr(deploy.subprocess, "run", transport)
-    args = ["--domain", domain, "--container", "unit-home-assistant"]
+    args = ["--domain", domain, "--container", "unit-home-assistant", "--batch", "--yes"]
     monkeypatch.setattr(sys, "argv", ["deploy_ha.py", *args])
     assert deploy.main() == 0 and capture[-1] == "sent"
+
+
+# Intent: declining an interactive install or omitting batch consent stops before deployment preparation.
+@pytest.mark.parametrize("restart", [False, True])
+def test_install_requires_confirmation_before_resolving_container(monkeypatch, restart) -> None:
+    args = ["deploy_ha.py", "--container", "unit-home-assistant", *(["--restart"] if restart else [])]
+    monkeypatch.setattr(deploy, "container_id", lambda _: pytest.fail("container selected before consent"))
+    monkeypatch.setattr(sys, "argv", [*args, "--batch"])
+    with pytest.raises(SystemExit, match="requires --yes"):
+        deploy.main()
+
+    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr("builtins.input", lambda _: "n")
+    assert deploy.main() == 0

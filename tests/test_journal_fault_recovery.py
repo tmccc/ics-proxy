@@ -8,6 +8,7 @@ import pytest
 
 from ics_proxy_core.engine.command_outcomes import OwnerWire
 from ics_proxy_core.engine.managed_intent import ManagedRequests, insert_request
+from ics_proxy_core.engine.stop_settlement import stop_rejections
 from ics_proxy_core.engine.store import Journal, fingerprint
 from tests.prototype_rig import START
 
@@ -112,6 +113,43 @@ def test_owner_reply_diagnostics_survive_out_of_order_wire_storage(tmp_path):
         observed = j.outcomes.owner(request, include_wires=True)
         assert observed is not None and [wire.wire for wire in observed.wires] == [second, first]
         assert observed.reply_known and observed.state == "running"
+
+
+@pytest.mark.parametrize("competing_reply", [None, "Rejected"])
+def test_owner_stop_rejection_with_bounded_reply_storage(tmp_path, competing_reply):
+    path = tmp_path / "bounded-replies.db"
+    with closing(Journal(path, "synthetic", capacity=1)) as journal:
+        ManagedRequests(journal)
+        local = journal.start("start-report", START, owner_authorized=True)["transactionId"]
+        request, other_request = "first-stop", "second-stop"
+        for identifier in (request, other_request):
+            insert_request(journal, identifier, "stop_session", 0, {"_session_stop": {"local": local}}, state="running")
+        journal.db.executescript("""
+            CREATE TEMP TRIGGER refuse_wire BEFORE INSERT ON owner_command_wires
+            BEGIN SELECT RAISE(ABORT, 'fixture refusal'); END;
+            CREATE TEMP TRIGGER refuse_checkpoint BEFORE INSERT ON meta
+            WHEN NEW.key GLOB 'retained_transaction_reply_owner:*'
+            BEGIN SELECT RAISE(ABORT, 'fixture refusal'); END;
+        """)
+        first = OwnerWire("first-wire", request, request, "boot", "RemoteStopTransaction", local, None)
+        second = OwnerWire("second-wire", other_request, other_request, "boot", "RemoteStopTransaction", local, None)
+        journal.outcomes.record_owner_reply(first, [3, first.wire, {"status": "Rejected"}])
+        journal.outcomes.record_owner_wire(second)
+        if competing_reply is not None:
+            journal.outcomes.record_owner_reply(second, [3, second.wire, {"status": competing_reply}])
+        assert journal.outcomes.buffered_stop_rejections()[0] == [(request, local, first.wire)]
+
+        journal.stop("stop-report", {"transactionId": local, "meterStop": 1010, "timestamp": START["timestamp"]})
+        journal.db.execute("DROP TRIGGER refuse_wire")
+        journal.outcomes.retry_owner_writes()
+
+    with closing(Journal(path, "synthetic", capacity=1)) as journal:
+        rejections = stop_rejections(journal)
+        closed = journal.db.execute(
+            f"{rejections.prefix}SELECT id FROM managed_requests WHERE {rejections.closed_receipts}",
+            (*rejections.bindings, "stop_session"),
+        ).fetchall()
+        assert [row["id"] for row in closed] == ([other_request] if competing_reply is None else [])
 
 
 # Intent: settle a definite owner Start rejection from exact evidence after both normal writes fail.

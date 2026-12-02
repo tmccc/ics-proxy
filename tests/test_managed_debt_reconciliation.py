@@ -440,7 +440,7 @@ async def test_vendor_error_operator_reconciliation(tmp_path, tls, unused_tcp_po
     async with managed_bench(tmp_path, tls, unused_tcp_port) as rig:
         strategy = strategy_file(rig, tmp_path)
         config, native_port = tmp_path / "trial.json", rig.prepared.observer.port
-        assert await operator.run("check", config, strategy, None, native_port, kind="vendor-write") == 0
+        assert await operator.run("check", config, strategy, None, native_port) == 0
         s = managed_session(rig)
         await s.start()
         c = ManagedController(s)

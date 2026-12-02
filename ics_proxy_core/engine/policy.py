@@ -119,6 +119,8 @@ class Policy:
 
     # Validate a cloud command on the single connector before its transaction ids are translated.
     def validate(self, action: str, payload: dict[str, Any]) -> None:
+        if action == "TriggerMessage" and payload.get("requestedMessage") == "BootNotification":
+            raise DeniedError("the vendor cannot trigger a charger boot notification")
         if action == "DataTransfer" and payload.get("vendorId") == "IoCharger":
             from .ics_writes import known_write, validate_write
 

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from typing import Any
 
@@ -300,14 +301,32 @@ def matches_history_fault(fault: dict[str, Any], failure: dict[str, Any], *, att
 
 # Repair the parser fault under the installed capability and preserve the existing archive policy.
 def acknowledge_start_attempts(
+    journal: Journal,
+    book: ResourceBook,
+    spec: NativeBoundedSpec,
+    native: HandoverEvidence,
+    *,
+    confirmed_attempt: tuple[str, str] | None = None,
+) -> dict[str, Any]:
+    return _reconcile(journal, book, spec, native, attempts=True, confirmed_attempt=confirmed_attempt)
+
+
+def inspect_start_attempts(
     journal: Journal, book: ResourceBook, spec: NativeBoundedSpec, native: HandoverEvidence
 ) -> dict[str, Any]:
-    return _reconcile(journal, book, spec, native, attempts=True)
+    return _reconcile(journal, book, spec, native, attempts=True, inspect_attempts=True)
 
 
 # Both operator actions verify the existing owned zero before atomically recording what cleared the fault.
 def _reconcile(
-    journal: Journal, book: ResourceBook, spec: NativeBoundedSpec, native: HandoverEvidence, *, attempts: bool
+    journal: Journal,
+    book: ResourceBook,
+    spec: NativeBoundedSpec,
+    native: HandoverEvidence,
+    *,
+    attempts: bool,
+    confirmed_attempt: tuple[str, str] | None = None,
+    inspect_attempts: bool = False,
 ) -> dict[str, Any]:
     fault, failure = journal.fault.read({}), journal.get("managed_native_failure", {})
     policy = history_policy(journal, spec.digest)
@@ -348,6 +367,16 @@ def _reconcile(
             archived_names = {
                 json.loads(r[0])["filename"] for r in journal.db.execute("SELECT body FROM native_start_attempts")
             }
+            candidates = {
+                fingerprint(row): row
+                for row in unassigned.values()
+                if row["idTagStart"] in plans and row["filename"] not in archived_names
+            }
+            fault_digest = fingerprint({"fault": fault, "failure": failure})
+            if confirmed_attempt is None:
+                matched = any(0 <= failure["at_epoch"] - row["startTime"] <= 30 for row in candidates.values())
+            else:
+                matched = confirmed_attempt[0] == fault_digest and confirmed_attempt[1] in candidates
             if (
                 journal.get("native_history_policy") != policy
                 or journal.get("native_start_attempt_recovery") is not None
@@ -361,12 +390,7 @@ def _reconcile(
                 or type(intent.get("revision")) is not int
                 or not 0 <= intent["revision"] < 2**53 - 1
                 or journal.has_unsettled_sessions()
-                or not any(
-                    row["idTagStart"] in plans
-                    and 0 <= failure["at_epoch"] - row["startTime"] <= 30
-                    and row["filename"] not in archived_names
-                    for row in unassigned.values()
-                )
+                or (not inspect_attempts and not matched)
             ):
                 raise RecoveryRequiredError("the fault does not match a reconciled scheduled start attempt")
             known = {r[0] for r in journal.db.execute("SELECT digest FROM native_history_records")}
@@ -374,6 +398,19 @@ def _reconcile(
                 raise RecoveryRequiredError("unexpected numbered history needs reconciliation")
             superseded = _superseded_tests(journal, intent["revision"], fault["at_epoch"])
             journal.require_allocation()
+            if inspect_attempts:
+                return {
+                    "fault_digest": fault_digest,
+                    "host_failure_at": failure["at_epoch"],
+                    "attempts": [
+                        {"digest": digest, "charger_started_at": row["startTime"], "start_ms": row["startMs"]}
+                        for digest, row in sorted(candidates.items())
+                    ],
+                    "charging_started": False,
+                }
+            repaired_at = time.time()
+            if not math.isfinite(repaired_at) or not 0 < fault["at_epoch"] <= repaired_at:
+                raise RecoveryRequiredError("host clock precedes the saved native fault")
             audit_history(journal, spec.digest, list(native.history), False)
             summary = {"unassigned_attempts": len(unassigned)}
             write_intent(journal, ControlIntent(intent["mode"], intent["revision"]), "paused")
@@ -385,7 +422,8 @@ def _reconcile(
                     "prior_intent": intent,
                     "superseded_test_proofs": superseded,
                     "native_digest": native.digest,
-                    "at_epoch": time.time(),
+                    "at_epoch": repaired_at,
+                    **({"confirmed_attempt_digest": confirmed_attempt[1]} if confirmed_attempt is not None else {}),
                     **summary,
                 },
             )

@@ -345,7 +345,7 @@ async def test_waiting_vendor_read_cannot_move_to_new_charger(tmp_path):
         rig.store.put("trial_binding", {"boot_digest": "synthetic"})
         await rig.boot()
         await rig.cloud()
-        payload = {"requestedMessage": "BootNotification"}
+        payload = {"requestedMessage": "StatusNotification"}
         assert (await rig.vendor("before-reconnect", "TriggerMessage", payload))[0] == 3
 
         await rig.gateway.receive("vendor", build_call("waiting-read", "TriggerMessage", payload))
@@ -355,5 +355,22 @@ async def test_waiting_vendor_read_cannot_move_to_new_charger(tmp_path):
 
         assert len(rig.charger_frames) == before
         assert rig.vendor_frames[-1][:3] == [4, "waiting-read", "InternalError"]
+    finally:
+        await rig.close()
+
+
+async def test_vendor_cannot_trigger_charger_boot(tmp_path):
+    from tests.prototype_rig import Rig
+
+    rig = Rig(tmp_path / "read-boot.db")
+    try:
+        await rig.boot()
+        await rig.cloud()
+        boot = rig.gateway.boot_observation
+        before = len(rig.charger_frames)
+        answer = await rig.vendor("trigger-boot", "TriggerMessage", {"requestedMessage": "BootNotification"})
+        assert answer[:3] == [4, "trigger-boot", "SecurityError"]
+        assert len(rig.charger_frames) == before
+        assert rig.gateway.boot_observation == boot
     finally:
         await rig.close()

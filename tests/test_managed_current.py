@@ -250,8 +250,9 @@ async def test_current_api_requires_exact_argument_shape_before_actual_profile_w
                     {"current_a": 16, "duration_seconds": 120},
                     {"current_a": 16, "hardware_limit": 99},
                 ]:
-                    result = await call(socket, "set_current", revision=0, **fields)
-                    assert result == {"ok": False, "error": "invalid_request"}
+                    identifier = uuid.uuid4().hex
+                    result = await call(socket, "set_current", id=identifier, revision=0, **fields)
+                    assert result == {"id": identifier, "ok": False, "error": "invalid_request"}
                 assert test.rig.bench.device_calls == before
                 assert test.session.journal.db.execute("SELECT COUNT(*) FROM managed_requests").fetchone()[0] == 0
 

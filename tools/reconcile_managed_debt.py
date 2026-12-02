@@ -38,7 +38,7 @@ async def run(
 ) -> int:
     if type(native_port) is not int or not 1 <= native_port <= 65535:
         raise SecurityError("native HTTP port is invalid")
-    if kind is None and (action != "inspect" or evidence_path is not None):
+    if kind is None and (action == "reconcile" or evidence_path is not None):
         raise SecurityError("select an explicit debt kind to check or reconcile evidence")
     if kind is not None and kind not in ATTESTATIONS:
         raise SecurityError("operator debt kind is invalid")
@@ -107,11 +107,13 @@ def main() -> int:
     parser.add_argument(
         "--kind",
         choices=tuple(ATTESTATIONS),
-        help="omit with inspect to list candidates. Required for check, reconcile, or --evidence.",
+        help="omit with inspect to list candidates. Required for reconcile or --evidence.",
     )
     parser.add_argument("--evidence", type=Path)
     parser.add_argument("--native-port", type=int, default=80)
     args = parser.parse_args()
+    if args.kind is None and (args.action == "reconcile" or args.evidence is not None):
+        parser.error("--kind is required for reconcile or --evidence")
     os.umask(0o077)
     try:
         return asyncio.run(

@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 
+from ics_proxy_core.engine import managed_intent
 from ics_proxy_core.engine.delivery_reply import DeliveryReply
 from ics_proxy_core.engine.gateway import decode
 from ics_proxy_core.engine.managed import ManagedController
@@ -30,7 +31,12 @@ from ics_proxy_core.engine.native_history import (
     audit_history,
     history_policy,
 )
-from ics_proxy_core.engine.native_history_recovery import acknowledge_history_policy, matches_history_fault
+from ics_proxy_core.engine.native_history_recovery import (
+    acknowledge_history_policy,
+    acknowledge_start_attempts,
+    inspect_start_attempts,
+    matches_history_fault,
+)
 from ics_proxy_core.engine.security import SecurityError
 from ics_proxy_core.engine.store import Journal, RecoveryRequiredError, fingerprint
 from ics_proxy_core.engine.trial_handover_evidence import HandoverEvidence
@@ -970,8 +976,6 @@ async def test_recover_unassigned_start_to_verified_pause(
     monkeypatch: pytest.MonkeyPatch,
     native_limit: int,
 ) -> None:
-    from ics_proxy_core.engine.native_history_recovery import acknowledge_start_attempts
-
     async with missing_history(tmp_path, tls, unused_tcp_port, monkeypatch) as fault:
         rig, journal = fault.rig, fault.journal
         native = await rig.prepared.observer.observe_handover()
@@ -1090,7 +1094,31 @@ async def test_recover_unassigned_start_to_verified_pause(
             acknowledge_start_attempts(journal, fault.book, rig.spec, native)
         assert database(journal) == before
         journal.db.execute("DROP TRIGGER reject_recovery")
-        result = acknowledge_start_attempts(journal, fault.book, rig.spec, native)
+        if native_limit == 32:
+            before = database(journal)
+            inspection = inspect_start_attempts(journal, fault.book, rig.spec, old_attempt)
+            assert database(journal) == before
+            [candidate] = inspection["attempts"]
+            attempt_digest = candidate["digest"]
+            assert candidate["charger_started_at"] == attempt["startTime"] - 60
+            assert inspection["host_failure_at"] == failure["at_epoch"]
+            fault_digest = inspection["fault_digest"]
+            with pytest.raises(RecoveryRequiredError):
+                acknowledge_start_attempts(
+                    journal, fault.book, rig.spec, old_attempt, confirmed_attempt=("0" * 64, attempt_digest)
+                )
+            with pytest.raises(RecoveryRequiredError):
+                acknowledge_start_attempts(
+                    journal, fault.book, rig.spec, native, confirmed_attempt=(fault_digest, attempt_digest)
+                )
+            assert database(journal) == before
+            attempt["startTime"] -= 60
+            result = acknowledge_start_attempts(
+                journal, fault.book, rig.spec, old_attempt, confirmed_attempt=(fault_digest, attempt_digest)
+            )
+            assert journal.get("native_start_attempt_recovery")["confirmed_attempt_digest"] == attempt_digest
+        else:
+            result = acknowledge_start_attempts(journal, fault.book, rig.spec, native)
         assert result["unassigned_attempts"] == 1
         assert journal.get("managed_control_intent") == {"mode": "paused", "revision": initial["revision"] + 1}
         assert journal.get("native_start_attempt_recovery")["prior_failure"] == failure
@@ -1100,6 +1128,9 @@ async def test_recover_unassigned_start_to_verified_pause(
         assert tuple(
             journal.db.execute("SELECT state,result FROM managed_requests WHERE id=?", (uncertain_id,)).fetchone()
         ) == ("uncertain", uncertain_result)
+        with monkeypatch.context() as clock:
+            clock.setattr(time, "time", lambda: now - 60)
+            assert not managed_intent.unfinished_owner_requests(journal)
         assert journal.get("control")["inhibit"] and journal.active() is None
         assert not starts(rig)
         journal.close()

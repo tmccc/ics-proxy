@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 TRANSACTION_COMMANDS = frozenset({"RemoteStartTransaction", "RemoteStopTransaction"})
 STOP_ACCEPTANCE_GRACE_SECONDS = 5
+STOP_EVIDENCE_INCOMPLETE_THROUGH = "stop_evidence_incomplete_through"
 VENDOR_RESULTS = ("Accepted", "Rejected", "NotSupported", "Unknown", "reply")
 type TransactionReplyStatus = Literal["Accepted", "Rejected"]
 _LOGGER = logging.getLogger(__name__)
@@ -353,6 +354,8 @@ class CommandOutcomes:
         self.journal = journal
         self._pending: dict[str, PendingVendor] = {}
         self._owner_writes: dict[str, OwnerWire] = {}
+        self.stop_evidence_incomplete_through = 0
+        self._saved_stop_evidence_incomplete_through = 0
         self._owner_sessions: dict[str, int] = {}
         self._read_binding_pending = False
         self._shutdown_ticket: str | None = None
@@ -490,16 +493,54 @@ class CommandOutcomes:
                 break
             self._owner_sessions.pop(ticket, None)
 
-    # Keep the exact evidence in memory before trying the independent storage write.
+    # Record evidence immediately, then try both stores before dropping any buffered outcome.
     def record_owner_wire(self, wire: OwnerWire) -> None:
         if wire.action == "RemoteStopTransaction" and wire.ticket == self._shutdown_ticket and wire.reply is None:
             self._mark_shutdown_stop(wire)
         if wire.action == "RemoteStopTransaction" and wire.reply == "Accepted" and wire.local and wire.boot:
             self._note_recent_stop(wire.local, wire.boot, StopAttempt("local", wire.request or wire.ticket, wire.wire))
         self._owner_writes[wire.wire] = wire
-        if len(self._owner_writes) > self.journal.capacity:
-            self._owner_writes.pop(next(iter(self._owner_writes)))
-        self._save_owner_wire(wire)
+        definite = wire.action in TRANSACTION_COMMANDS and wire.reply in ("Accepted", "Rejected")
+        try:
+            if not self._save_owner_wire(wire) and definite:
+                self._retain_transaction_reply("owner", wire)
+        finally:
+            self._bound_owner_writes(wire)
+
+    # Prefer a known Stop outcome while its two stores remain unavailable.
+    def _bound_owner_writes(self, wire: OwnerWire) -> None:
+        if len(self._owner_writes) <= self.journal.capacity:
+            return
+        for pending in self._owner_writes.values():
+            if pending.action != "RemoteStopTransaction" or pending.reply not in ("Accepted", "Rejected"):
+                self._owner_writes.pop(pending.wire)
+                return
+        try:
+            retained_replies = self._retained_owner_replies()
+        except sqlite3.Error:
+            retained_replies = ()
+        for retained in retained_replies:
+            if self._owner_writes.get(retained.wire) == retained:
+                self._owner_writes.pop(retained.wire)
+                return
+        # If no exact reply fits or can be saved, withhold inferred success.
+        # Local session IDs increase, so one bound covers any replies that no longer fit.
+        discarded = self._owner_writes.pop(wire.wire)
+        if discarded.local is not None:
+            self.stop_evidence_incomplete_through = max(self.stop_evidence_incomplete_through, discarded.local)
+            self._save_incomplete_stop_evidence()
+
+    # Retry the bounded fence independently of the original exact reply writes.
+    def _save_incomplete_stop_evidence(self) -> None:
+        if self.stop_evidence_incomplete_through == self._saved_stop_evidence_incomplete_through:
+            return
+        try:
+            self.journal.put(STOP_EVIDENCE_INCOMPLETE_THROUGH, self.stop_evidence_incomplete_through)
+        except sqlite3.Error:
+            if self.journal.db.in_transaction:
+                raise
+        else:
+            self._saved_stop_evidence_incomplete_through = self.stop_evidence_incomplete_through
 
     # Capture an exact received status before the action-specific result owner can fail while saving it.
     def record_owner_reply(self, wire: OwnerWire, frame: Frame) -> OwnerWire:
@@ -518,8 +559,6 @@ class CommandOutcomes:
             )
         received = replace(wire, reply=status)
         self.record_owner_wire(received)
-        if wire.action in TRANSACTION_COMMANDS and definite is not None and wire.wire in self._owner_writes:
-            self._retain_transaction_reply("owner", received)
         return received
 
     # Preserve the Accepted Stop key for older readers, which treat every record under that key as an acceptance.
@@ -655,9 +694,9 @@ class CommandOutcomes:
                 raise
 
     # The optional evidence write cannot delay a protective send already authorized by the original journal.
-    def _save_owner_wire(self, wire: OwnerWire) -> None:
+    def _save_owner_wire(self, wire: OwnerWire) -> bool:
         try:
-            self.journal.db.execute(
+            saved = self.journal.db.execute(
                 "INSERT INTO owner_command_wires VALUES(?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(wire) DO UPDATE SET reply=excluded.reply "
                 "WHERE request IS excluded.request AND ticket=excluded.ticket AND boot IS excluded.boot "
@@ -668,21 +707,22 @@ class CommandOutcomes:
         except sqlite3.Error:
             if self.journal.db.in_transaction:
                 raise
-            return
+            return False
+        if saved.rowcount != 1:
+            return False
         self._owner_writes.pop(wire.wire, None)
+        return True
 
     # A failed optional evidence write can recover after its caller finishes.
     def retry_owner_writes(self) -> None:
-        retained = self._retained_owner_replies()
-        for reply in retained:
+        self._save_incomplete_stop_evidence()
+        for reply in self._retained_owner_replies():
             buffered = self._owner_writes.get(reply.wire)
-            if buffered is None or buffered.reply is None and replace(reply, reply=None) == buffered:
-                self._owner_writes[reply.wire] = reply
+            eligible = buffered is None or buffered == reply or replace(reply, reply=None) == buffered
+            if eligible and self._save_owner_wire(reply):
+                self._clear_retained_reply("owner", reply)
         for wire in tuple(self._owner_writes.values()):
             self._save_owner_wire(wire)
-        for reply in retained:
-            if reply.wire not in self._owner_writes:
-                self._clear_retained_reply("owner", reply)
         if self._read_binding_pending:
             self.retain_bound_owner_start()
         else:
@@ -1504,6 +1544,11 @@ class CommandOutcomes:
 
     # Reuse live publication after initialization so a failed settlement can roll back and retry independently.
     def recover_transaction_replies(self) -> None:
+        incomplete = self.journal.get(STOP_EVIDENCE_INCOMPLETE_THROUGH, 0)
+        if type(incomplete) is not int or not 0 <= incomplete < 2**31:
+            raise RecoveryRequiredError("invalid incomplete Stop evidence bound")
+        self._saved_stop_evidence_incomplete_through = incomplete
+        self.stop_evidence_incomplete_through = max(self.stop_evidence_incomplete_through, incomplete)
         replies = {reply.mutation: reply for reply in self._retained_vendor_replies()}
         for row in self.journal.db.execute(
             "SELECT token,action,wire_request,wire_result FROM mutations JOIN vendor_command_scope ON mutation=token "

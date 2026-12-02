@@ -110,8 +110,8 @@ def apply_mutant(tree: ast.AST, mutant: Mutant) -> str:
 
 # Run pytest for the chosen tests and report whether all of them passed.
 # A mutant survives only when the tests stay green; a hanging mutant counts as caught.
-def _tests_pass(pytest_args: list[str]) -> bool:
-    command = [sys.executable, "-B", "-m", "pytest", "-q", "-x", "--tb=no", "-p", "no:cacheprovider", *pytest_args]
+def _tests_pass(pytest_args: list[str], *, mutant: Path | None = None) -> bool:
+    command = [sys.executable, "-B", "-m", "pytest", "-q", "-x", "--tb=short", "-p", "no:cacheprovider", *pytest_args]
     try:
         # Equal-sized mutants can share mtime; a fresh cache namespace prevents reading another mutant's bytecode.
         with tempfile.TemporaryDirectory(prefix="mutation-cache-", dir=os.environ.get("TMPDIR")) as cache:
@@ -121,10 +121,15 @@ def _tests_pass(pytest_args: list[str]) -> bool:
         return False  # a hanging mutant is noticed by the tests
     if result.returncode == 0:
         return True
-    if result.returncode == 1 and re.search(
-        r"^(?:FAILED|ERROR) |\b[1-9][0-9]* (?:failed|error)", result.stdout + result.stderr, re.MULTILINE
-    ):
+    report = result.stdout + result.stderr
+    if result.returncode == 1 and re.search(r"^(?:FAILED|ERROR) |\b[1-9][0-9]* (?:failed|error)", report, re.MULTILINE):
         return False
+    if result.returncode == 2 and mutant is not None and re.search(r"^_+ ERROR collecting ", report, re.MULTILINE):
+        # A collection failure naming the mutated module proves a real difference from the checked baseline.
+        resolved = mutant.resolve()
+        target = re.escape((resolved.relative_to(ROOT) if resolved.is_relative_to(ROOT) else resolved).as_posix())
+        if re.search(rf"(?:^|/){target}(?::\d+|\))", report, re.MULTILINE):
+            return False
     raise InvalidTestRunError(f"pytest did not execute a usable test run (exit {result.returncode})")
 
 
@@ -140,7 +145,7 @@ def run(target: Path, pytest_args: list[str]) -> Iterator[tuple[Mutant, bool]]:
             raise InvalidTestRunError("the baseline changed the target source")
         for mutant in find_mutants(tree):
             target.write_text(apply_mutant(tree, mutant))
-            yield mutant, _tests_pass(pytest_args)
+            yield mutant, _tests_pass(pytest_args, mutant=target)
     finally:
         target.write_text(original)
 

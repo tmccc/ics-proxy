@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import sqlite3
 from pathlib import Path
@@ -10,7 +11,10 @@ from pathlib import Path
 import pytest
 
 from ics_proxy_core.engine.control_state import ControlState
+from ics_proxy_core.engine.policy import Policy
 from ics_proxy_core.engine.store import Journal
+from tests.prototype_rig import Rig
+from tests.runtime_rig import until
 
 
 # Intent: old falsey flags remain readable while explicit publication proof still requires JSON false.
@@ -77,6 +81,54 @@ def test_claim_retains_ceiling_and_independent_evidence(stopping):
     assert before == {"resume_limit": 6, "start_pending": True, "opaque": {"receipt": [1, 2]}, "stop_epoch": 4}
     fresh = ControlState({}).claimed("first", False, stopping, 32)
     assert fresh.values["resume_limit"] == 32
+
+
+async def test_missing_current_selection_defaults_to_six_only_for_managed_control(tmp_path):
+    rig = Rig(tmp_path / "state.db", Policy(max_current_a=32))
+    try:
+        controls = rig.gateway.controls
+        assert controls.desired() == 32
+        rig.store.put("managed_mode", {"mode": "app_schedule"})
+        assert controls.desired() == 6
+        controls._claim(False)
+        assert rig.store.get("control")["resume_limit"] == 6
+        rig.store.control.admit()
+        assert rig.store.get("control")["resume_limit"] == 6
+    finally:
+        await rig.close()
+
+
+async def test_unscoped_stops_with_different_guards_do_not_join(tmp_path, monkeypatch):
+    rig = Rig(tmp_path / "state.db")
+    pending = asyncio.Event()
+    observations = []
+
+    def first_guard():
+        pass
+
+    def second_guard():
+        pass
+
+    async def observed_stop(_epoch, ticket, _boot, _pending, _local, guard, *_evidence):
+        observations.append((ticket, guard))
+        await pending.wait()
+        return [3, ticket, {"status": "Accepted"}]
+
+    try:
+        controls = rig.gateway.controls
+        monkeypatch.setattr(controls, "_stop", observed_stop)
+        first = asyncio.create_task(controls.stop(guard=first_guard))
+        await until(lambda: len(observations) == 1)
+        second = asyncio.create_task(controls.stop(guard=second_guard))
+        try:
+            await until(lambda: len(observations) == 2)
+        finally:
+            pending.set()
+            replies = await asyncio.gather(first, second)
+        assert [guard for _, guard in observations] == [first_guard, second_guard]
+        assert replies[0][1] != replies[1][1]
+    finally:
+        await rig.close()
 
 
 # Intent: authority writes share the caller's larger SQL transaction and publish no cached state on failed COMMIT.

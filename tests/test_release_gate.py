@@ -39,21 +39,25 @@ def test_evaluate_waits_fails_or_passes() -> None:
 
 
 # Intent: the hosted checker polls the exact commit and ignores other providers and other commits.
-# Why: a similarly named check on another commit or provider cannot establish approval for this release.
-def test_check_run_fetch_is_bound_to_actions_and_full_commit(monkeypatch) -> None:
+# Why: a pull-request check can exercise a synthetic merge rather than the commit chosen for release.
+def test_check_run_fetch_is_bound_to_workflow_push_and_full_commit(monkeypatch) -> None:
     sha = "a" * 40
-    other_commit = {**_run("checks"), "head_sha": "b" * 40, "app": {"slug": "github-actions"}}
-    other_provider = {**_run("checks"), "head_sha": sha, "app": {"slug": "other-service"}}
-    right = {**_run("checks"), "head_sha": sha, "app": {"slug": "github-actions"}}
+    right = {**_run("Checks"), "head_sha": sha, "event": "push", "id": 8}
+    other_commit = {**right, "head_sha": "b" * 40, "id": 9}
+    pull_request = {**right, "event": "pull_request", "id": 10}
 
     # Verify the query and its time budget, then return both eligible and unrelated results.
     def fetch(command, **kwargs):
-        assert command[:3] == ["gh", "api", f"repos/example/ics-proxy/commits/{sha}/check-runs?filter=all"]
+        assert command[:3] == [
+            "gh",
+            "api",
+            f"repos/example/ics-proxy/actions/workflows/checks.yml/runs?event=push&head_sha={sha}",
+        ]
         assert 0 < kwargs["timeout"] <= 5
-        return SimpleNamespace(stdout="\n".join(json.dumps(row) for row in [other_commit, other_provider, right]))
+        return SimpleNamespace(stdout="\n".join(json.dumps(row) for row in [other_commit, pull_request, right]))
 
     monkeypatch.setattr(gate.subprocess, "run", fetch)
-    assert gate._fetch_check_runs("example/ics-proxy", sha, timeout=5) == [right]
+    assert gate._fetch_push_runs("example/ics-proxy", sha, timeout=5) == [{**right, "name": "checks"}]
     assert gate.main(["example/ics-proxy", sha, "--timeout", "5"]) == 0
     with pytest.raises(SystemExit) as error:
         gate.main(["example/ics-proxy", "main"])

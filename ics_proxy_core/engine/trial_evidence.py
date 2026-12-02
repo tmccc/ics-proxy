@@ -265,6 +265,11 @@ class NativeObserver:
                 values["TRANSACTIONS"] = await self._read("getTransaction", {})
                 if encoded(await self._read("getConfig")) != encoded(config):
                     raise StaleEvidenceError("native configuration changed during the connected audit")
+                session = _session_list(values["SESSION"])
+                if session == () or _closed_session_disagrees(session, values):
+                    latest = _session_list(await self._read("statistics", "SESSION"))
+                    if latest and len(latest) == 1 and (not session or latest[0] > 0):
+                        raise StaleEvidenceError("native session changed during the connected audit")
                 return replace(handover_evidence(config, values, started), observed_monotonic=elapsed_start)
         except TimeoutError:
             raise NativeTransportUnavailableError("complete native observation exceeded its deadline") from None
@@ -325,6 +330,35 @@ def native_profiles(smart: Any) -> tuple[Resource, ...]:
     if len({resource.key for resource in resources}) != len(resources):
         raise NativeContentError("resources", "native inventory contains duplicate resource identifiers")
     return tuple(resources)
+
+
+# An empty list can mean a transition. Malformed shapes cannot prove that the session changed.
+def _session_list(value: Any) -> tuple[int, ...] | None:
+    try:
+        sessions = value["saveData"]["sessionList"]
+        if isinstance(sessions, list) and len(sessions) <= 1:
+            return tuple(integer(session["_transactionId"], -1) for session in sessions)
+    except ValueError, KeyError, TypeError:
+        pass
+    return None
+
+
+# Recheck only plausible races between a closed SESSION and later electrical reads.
+def _closed_session_disagrees(session: tuple[int, ...] | None, values: dict[str, Any]) -> bool:
+    if not session or session[0] > 0:
+        return False
+    try:
+        [connector], [meter] = values["CONNECTOR"], values["METER"]
+        if connector["info"]["CP"] == "C" and connector["connStatus"] == "Charging":
+            return True
+        currents, powers = meter["meterData"]["cur"], meter["meterData"]["power"]
+        if not isinstance(currents, list) or len(currents) != 3 or not isinstance(powers, list) or len(powers) != 4:
+            return False
+        return (
+            max(number(value, 10000) for value in currents) > 0 or max(number(value, 1000000) for value in powers) > 0
+        )
+    except ValueError, KeyError, TypeError:
+        return False
 
 
 # Validate the single-connector inventory and combine its meter, session and optional history into one snapshot.

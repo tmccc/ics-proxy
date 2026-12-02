@@ -15,7 +15,7 @@ from functools import partial
 from typing import Any
 
 from .. import commands
-from ..constants import HUB_PROFILE_ID
+from ..constants import HUB_PROFILE_ID, MANAGED_DEFAULT_CURRENT_A
 from ..frames import Frame
 from .command_outcomes import transaction_reply_status
 from .command_processor import CommandPriority, CommandProcessor
@@ -233,7 +233,7 @@ class LocalControl:
         return (
             0.0
             if state.get("inhibit")
-            else number(state.get("resume_limit", self.policy.max_current_a), self.policy.max_current_a)
+            else number(state.get("resume_limit", self._resume_default), self.policy.max_current_a)
         )
 
     # A real Accepted result on the current transport is necessary before charging-capable vendor commands.
@@ -271,6 +271,11 @@ class LocalControl:
         if ticket is not None and self.journal.get("control", {}).get("ticket") != ticket:
             raise ControlSupersededError("a newer local operation superseded this request")
 
+    # Managed selection starts at six unless an explicit value has been recorded.
+    @property
+    def _resume_default(self) -> float:
+        return MANAGED_DEFAULT_CURRENT_A if self.journal.get("managed_mode") else self.policy.max_current_a
+
     # Record ownership and uncertainty before anything can be sent to the charger.
     def _claim(self, inhibit: bool, stopping: bool = False) -> tuple[int, str]:
         phase = self.journal.phase.read()
@@ -283,7 +288,7 @@ class LocalControl:
         elif not phase.legacy_active:
             raise DeniedError("trial local controls are frozen")
         ticket = uuid.uuid4().hex
-        self.journal.control.claim(previous, ticket, inhibit, stopping, self.policy.max_current_a)
+        self.journal.control.claim(previous, ticket, inhibit, stopping, self._resume_default)
         return self.epoch(), ticket
 
     # Complete only this operation; a retired response cannot release a newer stop's hold.
@@ -594,6 +599,7 @@ class LocalControl:
         station_flowing: Callable[[], bool] | None = None,
         prove_stop: ProveStop | None = None,
         on_claim: Callable[[str], None] | None = None,
+        on_claimed: Callable[[], None] | None = None,
         owner: tuple[object, ...] | None = None,
         priority: CommandPriority = CommandPriority.RESTRICT,
         request_id: str | None = None,
@@ -607,6 +613,7 @@ class LocalControl:
             station_flowing,
             prove_stop,
             on_claim,
+            on_claimed,
             owner,
             request_id,
             stop_zero,
@@ -623,6 +630,7 @@ class LocalControl:
         station_flowing: Callable[[], bool] | None,
         prove_stop: ProveStop | None,
         on_claim: Callable[[str], None] | None,
+        on_claimed: Callable[[], None] | None,
         owner: tuple[object, ...] | None,
         request_id: str | None,
         stop_zero: StopZeroEvidence | None,
@@ -631,14 +639,34 @@ class LocalControl:
             raise RecoveryRequiredError("an absent station ceiling permits only an independently guarded Stop")
         if guard is not None:
             guard()
-        if expected_local is not None and self.journal.active() not in (None, expected_local):
+        active = self.journal.active()
+        if expected_local is not None and active not in (None, expected_local):
             raise RecoveryRequiredError("scheduled Stop no longer owns the active transaction")
+        key = (
+            owner
+            if owner is not None
+            else (
+                "unscoped",
+                self.epoch(),
+                self.boot(),
+                active,
+                expected_local,
+                guard,
+                station_absent,
+                station_flowing,
+                prove_stop,
+                on_claim,
+                on_claimed,
+                request_id,
+                stop_zero,
+            )
+        )
         previous = self.journal.get("control", {})
         if (
             self._stopping is None
             or self._stopping.done()
             or previous.get("ticket") != self._stop_ticket
-            or owner != self._stop_owner
+            or key != self._stop_owner
         ):
             previous_stop_ticket, committed = self._stop_ticket, False
             try:
@@ -654,7 +682,9 @@ class LocalControl:
             finally:
                 if not committed:
                     self._stop_ticket = previous_stop_ticket
-            self._stop_owner = owner
+            if on_claimed is not None:
+                on_claimed()
+            self._stop_owner = key
             self._stopping = self._launch(
                 self._stop(
                     epoch,
@@ -932,7 +962,7 @@ class LocalControl:
             owner_scope=self.journal.outcomes.owner_scope(request_id, ticket, boot),
         ) as call:
             try:
-                limit = number(previous.get("resume_limit", self.policy.max_current_a), self.policy.max_current_a)
+                limit = number(previous.get("resume_limit", self._resume_default), self.policy.max_current_a)
                 if prepare_cutoff is None:
                     await self._cap(call, limit, epoch)
 
@@ -1155,7 +1185,7 @@ class LocalControl:
                 try:
                     result = await self._cap_result(
                         call,
-                        number(previous.get("resume_limit", self.policy.max_current_a), self.policy.max_current_a),
+                        number(previous.get("resume_limit", self._resume_default), self.policy.max_current_a),
                         epoch,
                     )
 

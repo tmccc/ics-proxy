@@ -1,4 +1,4 @@
-"""Supervisor notification backpressure cannot delay the actual asyncio watchdog or other deadlines."""
+"""Supervisor notification backpressure cannot delay the asyncio event loop."""
 
 import json
 import os
@@ -25,7 +25,7 @@ def guard(event, args):
 
 sys.addaudithook(guard)
 os.environ["NOTIFY_SOCKET"] = "@" + name
-from tools.managed_proxy import watchdog
+from tools.managed_proxy import notify
 
 # Real socket backpressure must not prevent an unrelated loop deadline from firing.
 async def run():
@@ -51,15 +51,13 @@ async def run():
                     pass
                 else:
                     raise AssertionError("receiver queue was not full")
-        stopped, deadline = asyncio.Event(), asyncio.Event()
+        deadline = asyncio.Event()
         loop = asyncio.get_running_loop()
         start = time.monotonic()
         loop.call_later(0.1, deadline.set)
-        task = asyncio.create_task(watchdog(stopped))
+        loop.call_soon(notify, "WATCHDOG=1")
         await asyncio.wait_for(deadline.wait(), 1)
         elapsed = time.monotonic() - start
-        stopped.set()
-        await task
         receiver.setblocking(False)
         packets = []
         while True:
@@ -74,7 +72,7 @@ asyncio.run(run())
 """
 
 
-# Intent: full and empty real supervisor queues both leave the actual watchdog's event loop responsive.
+# Intent: full and empty real supervisor queues both leave the event loop responsive.
 # Why: a synchronous notification must be best effort, including when its receiver remains open but stops draining.
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract Unix datagram namespace")
 @pytest.mark.parametrize("filled", [False, True])

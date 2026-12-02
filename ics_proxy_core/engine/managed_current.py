@@ -7,6 +7,7 @@ import sqlite3
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from ..constants import MANAGED_DEFAULT_CURRENT_A
 from .command_processor import CommandPriority
 from .current_policy import (
     CurrentSelection,
@@ -76,7 +77,9 @@ class ManagedCurrentLimits:
         ceiling = self.installed_ceiling()
         change = self.journal.current_change.read()
         value = (
-            change.value["current_a"] if change.selecting else self.journal.get("control", {}).get("resume_limit", 6)
+            change.value["current_a"]
+            if change.selecting
+            else self.journal.get("control", {}).get("resume_limit", MANAGED_DEFAULT_CURRENT_A)
         )
         if type(value) not in (int, float) or not 6 <= value <= ceiling or int(value) != value:
             raise SecurityError("persisted selected current is malformed")

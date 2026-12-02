@@ -248,6 +248,7 @@ class StopRejections:
     bindings: tuple[str, ...] = ()
     owner: str = f"({_OWNER_REJECTIONS})"
     vendor: str = f"({_VENDOR_REJECTIONS})"
+    incomplete_through: int = 0
 
     # A refusal must name both the request and the exact session that the request could stop.
     def owner_refusal(self, request: str, local: str) -> str:
@@ -288,7 +289,15 @@ class StopRejections:
     @property
     def closed_receipts(self) -> str:
         rejected = self.receipts
-        return f"action=? AND state IN ('accepted','running','uncertain') AND NOT {rejected} AND {STOP_REPORT_CLOSED}"
+        complete = (
+            ""
+            if self.incomplete_through == 0
+            else f" AND json_extract(result,'$._session_stop.local')>{self.incomplete_through}"
+        )
+        return (
+            f"action=? AND state IN ('accepted','running','uncertain') AND NOT {rejected} AND {STOP_REPORT_CLOSED}"
+            f"{complete}"
+        )
 
 
 SAVED_STOP_REJECTIONS = StopRejections()
@@ -330,10 +339,17 @@ def stop_completion_fields(
 # Use retained replies until their original wire rows are available to the same selector.
 def stop_rejections(journal: Journal) -> StopRejections:
     owner, vendor = journal.outcomes.buffered_stop_rejections()
+    incomplete_through = journal.outcomes.stop_evidence_incomplete_through
     if not owner and not vendor:
-        return SAVED_STOP_REJECTIONS
+        if incomplete_through == 0:
+            return SAVED_STOP_REJECTIONS
+        return StopRejections(incomplete_through=incomplete_through)
     return StopRejections(
-        _EFFECTIVE_REJECTIONS, (encoded(owner), encoded(vendor)), "owner_rejections", "vendor_rejections"
+        _EFFECTIVE_REJECTIONS,
+        (encoded(owner), encoded(vendor)),
+        "owner_rejections",
+        "vendor_rejections",
+        incomplete_through,
     )
 
 

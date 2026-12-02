@@ -97,6 +97,23 @@ async def test_regular_start_continues_until_explicit_pause(
         assert test.rig.bench.firmware.effective_limit() == 0 and len(starts(test.rig)) == 1
 
 
+async def test_before_initial_zero_commit_start_remains_unsent(tmp_path, tls, unused_tcp_port, monkeypatch):
+    async with owner_rig(tmp_path, tls, unused_tcp_port, monkeypatch) as test:
+        c, j = test.controller, test.session.journal
+        before = j.get("control")
+
+        def refuse_initial_zero(_lease):
+            raise DeniedError("initial zero claim was superseded")
+
+        monkeypatch.setattr(c.session.gateway.controls.decisions, "bind_initial_start_zero", refuse_initial_zero)
+        identifier, intent = uuid.uuid4().hex, c.requests.intent()
+        c.command(identifier, "start", intent.revision)
+        await c.charging.settle()
+        outcome = c.requests.receipt(identifier)
+        assert outcome["state"] == "failed" and outcome["result"]["classification"] == "preflight_refused_unsent"
+        assert c.requests.intent() == intent and j.get("control") == before and not starts(test.rig)
+
+
 # Intent: an expired Start applies zero before waiting on native readings, and still Stops if zero is refused.
 # Why: neither a slow reading nor a failed limit can leave the exact known session without protection.
 @pytest.mark.parametrize("scenario", ["zero-before-read", "zero-refused", "native-closed", "native-unavailable"])
@@ -825,8 +842,9 @@ async def test_normal_start_api_rejects_arbitrary_parameters_without_effects(
                 subprotocols=["ics-proxy.v1"],
             ) as socket:
                 before = copy.deepcopy(test.rig.bench.device_calls)
-                result = await call(socket, "start", revision=0, **extra)
-                assert result == {"ok": False, "error": "invalid_request"}
+                identifier = uuid.uuid4().hex
+                result = await call(socket, "start", id=identifier, revision=0, **extra)
+                assert result == {"id": identifier, "ok": False, "error": "invalid_request"}
                 assert test.rig.bench.device_calls == before and not starts(test.rig)
                 assert test.session.journal.db.execute("SELECT COUNT(*) FROM managed_requests").fetchone()[0] == 0
         finally:

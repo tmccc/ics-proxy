@@ -249,19 +249,19 @@ class ManagedCharging:
             self.guard(lease)
             initial = await c.settled_native()
             decisions.require_idle_start(self, lease, initial)
-            effects = True
 
-            # Capture this exact restrictive claim even if the outer worker is cancelled while its child finishes.
             def initial_zero_guard() -> None:
-                nonlocal effects
                 self.guard(lease, stopping=True)
                 if j.active() is not None:
-                    if lease.initial_zero_ticket is None:
-                        effects = False
                     raise DeniedError("another session began during the Start's idle hold")
                 decisions.bind_initial_start_zero(lease)
 
-            await c.session.gateway.controls.stop(guard=initial_zero_guard)
+            # Capture the committed claim even if the outer worker is cancelled while its child finishes.
+            def initial_zero_claimed() -> None:
+                nonlocal effects
+                effects = True
+
+            await c.session.gateway.controls.stop(guard=initial_zero_guard, on_claimed=initial_zero_claimed)
             self.guard(lease, stopping=True)
             lease.stop_epoch = j.get("control", {}).get("stop_epoch", 0)
             async with asyncio.timeout(15):

@@ -151,6 +151,7 @@ async def test_management_start_then_session_stop_at_zero_watts(tmp_path, tls, u
 
                 refused = uuid.uuid4().hex
                 assert await call(socket, "start", id=refused, revision=initial_revision, canvas_owner=prior_owner) == {
+                    "id": refused,
                     "ok": False,
                     "error": "not_ready",
                 }
@@ -172,7 +173,7 @@ async def test_management_start_then_session_stop_at_zero_watts(tmp_path, tls, u
                 refused = uuid.uuid4().hex
                 assert await call(
                     socket, "stop_session", id=refused, revision=revision, target=target, canvas_owner=prior_owner
-                ) == {"ok": False, "error": "not_ready"}
+                ) == {"id": refused, "ok": False, "error": "not_ready"}
                 assert (await call(socket, "receipt", request_id=refused))["result"]["state"] == "not_found"
                 assert not bench.remote_stop.is_set()
 

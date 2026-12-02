@@ -323,9 +323,9 @@ async def test_display_service_rejects_pre_adjustment_frames(
     action = "start" if starting else "stop_session"
     generation = await display_state(hass, "idle", "start" if starting else "stop")
 
-    # Submit the same offer with each frame timestamp through the real service.
-    async def tap_frame(epoch):
-        result = await call_session_command(hass, action, canvas_generation=generation, canvas_rendered_at_epoch=epoch)
+    # Submit each rendered offer through the real service.
+    async def tap_frame(epoch, offer=generation):
+        result = await call_session_command(hass, action, canvas_generation=offer, canvas_rendered_at_epoch=epoch)
         return result["confirmed"]
 
     wall, elapsed = base + 2, 102
@@ -334,15 +334,16 @@ async def test_display_service_rejects_pre_adjustment_frames(
     arrival = {"rewind": (base + 33, 154), "forward": (base + 23, 114), "forward_then_rewind": (base + 128, 154)}
     wall, elapsed = arrival[clock_change]
     assert not await tap_frame(original_frame)
-    fence = {"rewind": base + 54, "forward": base + 23, "forward_then_rewind": base + 128}[clock_change]
-    elapsed += fence - wall
-    wall = fence
-    assert not await tap_frame(fence)
+    renewed = await display_state(hass, "idle", "start" if starting else "stop")
+    assert renewed != generation
+    observed_wall = wall
+    assert not await tap_frame(observed_wall, renewed)
     assert action not in peer["commands"]
 
-    wall += 12
-    elapsed += 12
-    assert await tap_frame(fence + 1)
+    wall += 2
+    elapsed += 2
+    assert not await tap_frame(wall)
+    assert await tap_frame(wall, renewed)
     [command] = [request for request in peer["requests"] if request["command"] == action]
     assert command["revision"] == REVISION and command["canvas_owner"] == CANVAS_OWNER
     assert command.get("target") == (None if starting else TARGET)

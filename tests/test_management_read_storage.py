@@ -66,9 +66,12 @@ async def test_management_read_storage_refusal_recovers_same_socket(
                 assert (await call(socket, "status"))["result"]["healthy"]
                 refuse_read = True
                 try:
-                    response = await call(socket, command, **({"request_id": pause} if command == "receipt" else {}))
+                    identifier = uuid.uuid4().hex
+                    response = await call(
+                        socket, command, id=identifier, **({"request_id": pause} if command == "receipt" else {})
+                    )
                     assert attempts
-                    assert response == {"ok": False, "error": "not_ready"}
+                    assert response == {"id": identifier, "ok": False, "error": "not_ready"}
                 finally:
                     refuse_read = False
                 restored = (await call(socket, "status"))["result"]

@@ -49,7 +49,7 @@ the candidate. Keep any local historical references separate from the published 
 ```bash
 python tools/deploy_ha.py --container "$HA_CONTAINER" --dry-run
 OCPP_QUALIFICATION_REPORT="$QUALIFICATION_BUNDLE" python tools/deploy_ha.py \
-  --container "$HA_CONTAINER" --batch --collection-executors "$TRUSTED_EXECUTORS"
+  --container "$HA_CONTAINER" --batch --yes --collection-executors "$TRUSTED_EXECUTORS"
 ```
 
 The Docker installer checks the candidate, backs up the previous files, and verifies the installed bytes. An

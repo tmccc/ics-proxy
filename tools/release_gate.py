@@ -45,20 +45,24 @@ def evaluate(check_runs: Sequence[Mapping[str, object]], required: Sequence[str]
     return "pass", "all required checks succeeded"
 
 
-# Read all check runs of one commit through the `gh` CLI.
-# The gate needs the real result for the tagged commit, not the state of a branch.
-def _fetch_check_runs(repo: str, sha: str, *, timeout: float) -> list[dict[str, object]]:
+# The push workflow checks the commit that GitHub received. Restrict the result to that workflow and exact SHA.
+def _fetch_push_runs(repo: str, sha: str, *, timeout: float) -> list[dict[str, object]]:
     out = subprocess.run(
-        ["gh", "api", f"repos/{repo}/commits/{sha}/check-runs?filter=all", "--paginate", "--jq", ".check_runs[]"],
+        [
+            "gh",
+            "api",
+            f"repos/{repo}/actions/workflows/checks.yml/runs?event=push&head_sha={sha}",
+            "--paginate",
+            "--jq",
+            ".workflow_runs[]",
+        ],
         check=True,
         capture_output=True,
         text=True,
         timeout=timeout,
     ).stdout
     runs = (json.loads(line) for line in out.splitlines() if line.strip())
-    return [
-        run for run in runs if run.get("head_sha") == sha and (run.get("app") or {}).get("slug") == "github-actions"
-    ]
+    return [{**run, "name": "checks"} for run in runs if run.get("head_sha") == sha and run.get("event") == "push"]
 
 
 # Poll the check runs until the gate passes, fails or the timeout ends.
@@ -100,7 +104,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("provide a full release commit SHA")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("provide a finite positive timeout")
-    ok, detail = wait_for_gate(lambda remaining: _fetch_check_runs(args.repo, sha, timeout=remaining), args.timeout)
+    ok, detail = wait_for_gate(lambda remaining: _fetch_push_runs(args.repo, sha, timeout=remaining), args.timeout)
     print(("RELEASE GATE OK: " if ok else "RELEASE GATE FAILED: ") + detail, file=sys.stderr if not ok else sys.stdout)
     return 0 if ok else 1
 

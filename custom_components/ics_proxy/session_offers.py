@@ -131,6 +131,12 @@ class SessionCommandOffers:
     def owns(self, claim: SessionCommandOffer) -> bool:
         return self.pending is claim and self._claim_valid and self._binding(self._scope()) == claim.binding
 
+    # A clock step invalidates old rendered offers and any pending write which has not reached the proxy.
+    def clock_changed(self) -> None:
+        self.offer = None
+        self._claim_valid = False
+        self.coordinator.async_update_listeners()
+
     # A new offer needs a status read after the command outcome, even if the same action is still safe.
     def finish(self, claim: SessionCommandOffer, confirmed: bool, before_refresh: dict[str, Any] | None) -> None:
         if self.pending is not claim or self._retired:

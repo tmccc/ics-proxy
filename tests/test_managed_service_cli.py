@@ -694,6 +694,7 @@ async def test_automatic_release_waits_at_zero_after_cloud_loss(
         (True, None, True, False),
         pytest.param(False, "cloud_worker", False, False, id="unexpected-cloud-worker-exit"),
         pytest.param(False, "cancel_shutdown", False, False, id="cancelled-shutdown"),
+        pytest.param(False, "stalled_tick", False, False, id="watchdog-supervision-progress"),
         pytest.param(True, None, False, True, id="occupied-management-port"),
     ],
 )
@@ -720,6 +721,7 @@ async def test_managed_runner_signal_shutdown_retains_zero_and_records_stop(
         removed = []
         notifications = []
         loop = asyncio.get_running_loop()
+        stall_tick, tick_entered, resume_tick = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
         # Inject only prepared synthetic transport addresses; the session and both TLS protocol legs remain real.
         def create_session(prepared: Any, **kwargs: Any) -> TrialSession:
@@ -732,6 +734,16 @@ async def test_managed_runner_signal_shutdown_retains_zero_and_records_stop(
         def create_controller(session: TrialSession) -> ManagedController:
             controller = ManagedController(session)
             controllers.append(controller)
+            if failed_output == "stalled_tick":
+                original_tick = controller.tick
+
+                async def gated_tick() -> dict[str, Any]:
+                    if stall_tick.is_set():
+                        tick_entered.set()
+                        await resume_tick.wait()
+                    return await original_tick()
+
+                monkeypatch.setattr(controller, "tick", gated_tick)
             return controller
 
         # Signal registration is the outer runner boundary, separate from the real engine under test.
@@ -768,7 +780,7 @@ async def test_managed_runner_signal_shutdown_retains_zero_and_records_stop(
                 raise RuntimeError("synthetic output-worker creation refusal")
 
             monkeypatch.setattr(managed_proxy, "ReportWriter", refuse_writer)
-        elif failed_output is not None and failed_output != "cancel_shutdown":
+        elif failed_output not in (None, "cancel_shutdown", "stalled_tick"):
             blocked = rig.prepared.config.journal.with_suffix(
                 ".status.json" if failed_output == "status" else ".events.jsonl"
             )
@@ -783,6 +795,17 @@ async def test_managed_runner_signal_shutdown_retains_zero_and_records_stop(
                 await until(
                     lambda: session.gateway.controls.ready and session.gateway.vendor_registration == "Accepted"
                 )
+                if failed_output == "stalled_tick":
+                    stall_tick.set()
+                    await asyncio.wait_for(tick_entered.wait(), 8)
+                    pings = notifications.count("WATCHDOG=1")
+                    try:
+                        await asyncio.sleep(5.1)
+                        assert notifications.count("WATCHDOG=1") == pings
+                        assert not running.done()
+                    finally:
+                        resume_tick.set()
+                    await until(lambda: notifications.count("WATCHDOG=1") > pings)
                 if management_blocker is not None:
                     status_path = rig.prepared.config.journal.with_suffix(".status.json")
 
@@ -879,7 +902,7 @@ async def test_managed_runner_signal_shutdown_retains_zero_and_records_stop(
                         await asyncio.wait_for(running, 8)
                     assert controller.current._closing and controller.charging._closing
                 else:
-                    callbacks[signal.SIGTERM]()
+                    callbacks[signal.SIGHUP]()
                     assert await asyncio.wait_for(running, 8) == 0
             if failed_output == "status":
                 assert blocked.is_dir()
@@ -889,7 +912,7 @@ async def test_managed_runner_signal_shutdown_retains_zero_and_records_stop(
                 report = json.loads(rig.prepared.config.journal.with_suffix(".status.json").read_text())
                 assert report["running"] is False and report["state"] == "stopped"
                 assert report["shutdown_uncertain"] is False
-            assert set(removed) == {signal.SIGTERM, signal.SIGINT}
+            assert set(removed) == {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
             assert "WATCHDOG=1" in notifications and any(n.startswith("STOPPING=1") for n in notifications)
             assert session.closed and rig.bench.firmware.effective_limit() == 0
             assert rig.peer.runtime_user == 60 and rig.peer.configuration == rig.spec.configuration("trial")
@@ -899,6 +922,7 @@ async def test_managed_runner_signal_shutdown_retains_zero_and_records_stop(
                 if frame[2] in ("RemoteStartTransaction", "ClearChargingProfile")
             ]
         finally:
+            resume_tick.set()
             if management_blocker is not None:
                 management_blocker.close()
             if not running.done():

@@ -462,7 +462,7 @@ class Journal:
             or not 0 <= proof["count"] <= 10000
             or type(proof.get("observed_at")) not in (int, float)
             or not math.isfinite(proof["observed_at"])
-            or not 0 < proof["observed_at"] <= time.time() + 2
+            or not 0 < proof["observed_at"]
             or type(proof.get("floor")) is not int
             or type(counter) is not int
             or not 1000 <= proof["floor"] <= counter < 2**31 - 1

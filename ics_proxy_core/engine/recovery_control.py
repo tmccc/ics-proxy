@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..constants import HUB_PROFILE_ID
+from ..constants import HUB_PROFILE_ID, MANAGED_DEFAULT_CURRENT_A
 from .connection_scope import CloudAttemptScope, control_scope_matches, current_control_scope, current_scope
 from .control_state import ControlState
 from .managed_intent import OFFLINE_PAUSE, ControlIntent, decode_intent, record_automatic_pause, write_intent
@@ -336,7 +336,7 @@ class RecoveryControl:
             or (local == closed and native.output_limit_a == 0)
         ):
             return False
-        selected = j.get("control", {}).get("resume_limit", 6)
+        selected = j.get("control", {}).get("resume_limit", MANAGED_DEFAULT_CURRENT_A)
         return (
             native.is_fresh(5)
             and type(selected) in (int, float)
@@ -939,7 +939,7 @@ class RecoveryControl:
                     and controls.desired() == 0
                 ):
                     return
-                saved_current = control.values.get("resume_limit", 6)
+                saved_current = control.values.get("resume_limit", MANAGED_DEFAULT_CURRENT_A)
                 if type(saved_current) not in (int, float) or not 6 <= saved_current <= controls.policy.max_current_a:
                     return
                 selected_current = int(saved_current)

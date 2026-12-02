@@ -33,6 +33,17 @@ jobs:
       - name: Version check
         run: python tools/version.py check
 
+      - name: Check tagged release version and notes
+        if: ${{ github.ref_type == 'tag' }}
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python tools/version.py check "$RELEASE_TAG"
+          python tools/release_notes.py "$RELEASE_TAG" --output "$RUNNER_TEMP/release-notes.md"
+
+      - name: Check Home Assistant translations
+        run: python tools/check_translations.py
+
       - name: Lint
         run: ruff check .
 

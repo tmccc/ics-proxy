@@ -93,16 +93,77 @@ async def test_management_status_limit_leaves_pause_available(tmp_path, tls, unu
                     clock.setattr(managed_api, "time", SimpleNamespace(monotonic=lambda: now))
                     for _ in range(30):
                         assert (await call(dashboard, "status"))["ok"]
-                    assert await call(dashboard, "status") == {"ok": False, "error": "not_ready"}
+                    rejected = uuid.uuid4().hex
+                    assert await call(dashboard, "status", id=rejected) == {
+                        "id": rejected,
+                        "ok": False,
+                        "error": "not_ready",
+                    }
+                    assert (await call(owner, "status"))["ok"]
                     assert b.rig.bench.received_limits == before
                     pause = await call(owner, "pause", id=identifier, revision=c.requests.intent().revision)
                     assert pause["ok"] and pause["result"]["state"] == "accepted"
-                    assert await call(dashboard, "status") == {"ok": False, "error": "not_ready"}
+                    assert await call(dashboard, "status", id=rejected) == {
+                        "id": rejected,
+                        "ok": False,
+                        "error": "not_ready",
+                    }
                     now += 2.0
                     assert (await healthy(c))["local_hold_verified"]
                     receipt = (await call(owner, "receipt", request_id=identifier))["result"]
                     assert receipt["state"] == "completed"
                 assert b.rig.bench.received_limits[len(before) :] == [0]
+                assert not starts(b.rig)
+        finally:
+            await api.close()
+
+
+# Intent: unexpected faults remain correlated, and a second priority connection can still admit Pause.
+async def test_management_reports_unexpected_faults_and_retains_concurrent_pause(
+    tmp_path, tls, unused_tcp_port_factory, monkeypatch, caplog
+):
+    async with adjustable(tmp_path, tls, unused_tcp_port_factory(), monkeypatch) as b:
+        controller = b.controller
+        published = {**await healthy(controller), "running": True, "certificate_remaining_seconds": 86400}
+        port = unused_tcp_port_factory()
+        api = ManagementServer(ManagementSettings(port, tmp_path / "unused", TOKEN), controller, lambda: published)
+        await api.start()
+        options = {"additional_headers": {"Authorization": "Bearer " + TOKEN}, "proxy": None}
+        url = f"ws://127.0.0.1:{port}/management"
+        original_read, original_command = api.read_only, controller.command
+
+        def failed_read(*args, **kwargs):
+            raise ValueError("private fixture read failure")
+
+        def failed_after_command(*args, **kwargs):
+            original_command(*args, **kwargs)
+            raise ValueError("private fixture write failure")
+
+        try:
+            async with connect(url, subprotocols=["ics-proxy.v1"], **options) as dashboard:
+                read_id = uuid.uuid4().hex
+                with monkeypatch.context() as failure:
+                    failure.setattr(api, "read_only", failed_read)
+                    assert await call(dashboard, "status", id=read_id) == {
+                        "id": read_id,
+                        "ok": False,
+                        "error": "not_ready",
+                    }
+                assert api.read_only == original_read and (await call(dashboard, "status"))["ok"]
+                priority = {**options, "subprotocols": ["ics-proxy.pause.v1"]}
+                async with connect(url, **priority), connect(url, **priority) as second:
+                    await until(lambda: len(api.pause_clients) == 2)
+                    identifier = uuid.uuid4().hex
+                    with monkeypatch.context() as failure:
+                        failure.setattr(controller, "command", failed_after_command)
+                        assert await call(
+                            second, "pause", id=identifier, revision=controller.requests.intent().revision
+                        ) == {"id": identifier, "ok": False, "error": "outcome_unknown"}
+                assert (await healthy(controller))["local_hold_verified"]
+                receipt = (await call(dashboard, "receipt", request_id=identifier))["result"]
+                assert receipt["state"] == "completed"
+                assert caplog.messages.count("Unexpected management request failure") == 2
+                assert "private fixture" not in caplog.text
                 assert not starts(b.rig)
         finally:
             await api.close()
@@ -128,7 +189,7 @@ async def test_management_connections_leave_pause_available(tmp_path, tls, unuse
         dashboard_requests, dispatch = 0, api.dispatch
 
         # Hold ordinary dashboard work after it has a connection, leaving the real Pause admission in place.
-        async def delayed_dispatch(text, *, pause_only=False):
+        async def delayed_dispatch(text, *, pause_only=False, context=None):
             nonlocal dashboard_requests
             if mode != "idle" and json.loads(text).get("command") == "status":
                 dashboard_requests += 1
@@ -137,7 +198,7 @@ async def test_management_connections_leave_pause_available(tmp_path, tls, unuse
                 if dashboard_requests == 5:
                     extra_entered.set()
                 await release.wait()
-            return await dispatch(text, pause_only=pause_only)
+            return await dispatch(text, pause_only=pause_only, context=context)
 
         try:
             async with connect(url, **options) as dashboard:
@@ -155,13 +216,18 @@ async def test_management_connections_leave_pause_available(tmp_path, tls, unuse
                         revision=c.requests.intent().revision,
                         management_owner=other_owner,
                     )
-                    assert refused == {"ok": False, "error": "not_ready"}
+                    assert refused == {"id": refused_id, "ok": False, "error": "not_ready"}
                     assert c.requests.receipt(refused_id)["state"] == "not_found"
             owner_options = {**options, "subprotocols": ["ics-proxy.pause.v1", "ics-proxy.v1"]}
             if mode == "busy-with-extra-reader":
                 async with connect(url, **owner_options) as priority:
                     assert priority.subprotocol == "ics-proxy.pause.v1"
-                    assert await call(priority, "status") == {"ok": False, "error": "not_ready"}
+                    identifier = uuid.uuid4().hex
+                    assert await call(priority, "status", id=identifier) == {
+                        "id": identifier,
+                        "ok": False,
+                        "error": "not_ready",
+                    }
                     await asyncio.wait_for(priority.wait_closed(), 2)
             else:
                 owner_options = options
@@ -325,11 +391,13 @@ async def test_management_replays_bound_receipts_during_introduction_refusal(
                         expected = {"id": request["id"], "ok": True, "result": saved}
                         assert await call(socket, command, **request) == expected
                         assert await call(socket, command, **(request | conflict)) == {
+                            "id": request["id"],
                             "ok": False,
                             "error": "invalid_request",
                         }
                     fresh = uuid.uuid4().hex
                     assert await call(socket, "set_current", id=fresh, revision=stop["revision"], current_a=20) == {
+                        "id": fresh,
                         "ok": False,
                         "error": "not_ready",
                     }

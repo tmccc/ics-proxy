@@ -12,7 +12,7 @@ from dataclasses import replace
 from typing import Any
 
 from .. import commands
-from ..constants import HUB_PROFILE_ID
+from ..constants import HUB_PROFILE_ID, MANAGED_DEFAULT_CURRENT_A
 from ..frames import Frame
 from .command_processor import CommandPriority
 from .connection_scope import (
@@ -494,7 +494,7 @@ class NativeBoundedHandover:
     def _selected_measurements(self, native: HandoverEvidence, measured: MeasuredValues) -> MeasuredValues:
         j = self.gateway.journal
         if managed_current_ceiling(j, self.spec) == 32:
-            selected = j.get("control", {}).get("resume_limit", self.gateway.controls.policy.max_current_a)
+            selected = j.get("control", {}).get("resume_limit", MANAGED_DEFAULT_CURRENT_A)
             if type(selected) not in (int, float) or not 6 <= selected <= 32:
                 raise SecurityError("managed selected current is malformed")
             return measured.selected(selected)

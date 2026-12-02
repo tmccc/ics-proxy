@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import logging
 import re
 import sqlite3
 import time
@@ -33,6 +34,10 @@ from .trial_config import private_json
 PAUSE_SUBPROTOCOL = Subprotocol("ics-proxy.pause.v1")
 MANAGEMENT_OWNER_FIELD = "management_owner"
 LEGACY_MANAGEMENT_OWNER_FIELD = "canvas_owner"
+ORDINARY_CONNECTIONS = 4
+PAUSE_CONNECTIONS = 2
+REQUESTS_PER_SECOND = 30
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, repr=False)
@@ -63,6 +68,15 @@ class ManagementSettings:
         return cls(port, token_file, secret["token"])
 
 
+@dataclass
+class RequestContext:
+    """Keep only the validated correlation and whether dispatch could have admitted a write."""
+
+    recent: deque[float]
+    identifier: str | None = None
+    may_have_executed: bool = False
+
+
 class ManagementServer:
     """Ordinary work and clients that negotiate Pause have separate connection capacity."""
 
@@ -80,7 +94,7 @@ class ManagementServer:
         self._management_owner = hmac.digest(settings.token.encode(), encoded(identity).encode(), "sha256").hex()
         self.server: Server | None = None
         self.clients: set[ServerConnection] = set()
-        self.pause_client: ServerConnection | None = None
+        self.pause_clients: set[ServerConnection] = set()
         self.legacy_pause_client: ServerConnection | None = None
         self.idle: dict[ServerConnection, None] = {}
         self.recent: deque[float] = deque()
@@ -103,22 +117,27 @@ class ManagementServer:
         return None
 
     # Validation and rate bounds run before any intent, receipt or physical control can change.
-    async def dispatch(self, text: str | bytes, *, pause_only: bool = False) -> dict[str, Any]:
+    async def dispatch(
+        self, text: str | bytes, *, pause_only: bool = False, context: RequestContext | None = None
+    ) -> dict[str, Any]:
+        if context is None:
+            context = RequestContext(deque())
         if not isinstance(text, str) or len(text.encode()) > 2048:
-            self.limit_requests(self.recent)
+            self.limit_ordinary(context.recent)
             raise SecurityError("management requires a bounded text object")
         try:
             value = json.loads(text, object_pairs_hook=unique_object)
         except ValueError, RecursionError:
-            self.limit_requests(self.recent)
+            self.limit_ordinary(context.recent)
             raise SecurityError("management JSON is malformed") from None
         if (
             not isinstance(value, dict)
             or not isinstance(value.get("id"), str)
             or not re.fullmatch(r"[a-f0-9]{32}", value["id"])
         ):
-            self.limit_requests(self.recent)
+            self.limit_ordinary(context.recent)
             raise SecurityError("management identifier is invalid")
+        context.identifier = value["id"]
         command = value.get("command")
         fields = {"id", "command", "revision"}
         owner_fields = {MANAGEMENT_OWNER_FIELD, LEGACY_MANAGEMENT_OWNER_FIELD} & value.keys()
@@ -134,7 +153,10 @@ class ManagementServer:
         )
         if pause_only and not pause:
             raise UnavailableError("management reservation accepts Pause only")
-        self.limit_requests(self.recent_pauses if pause else self.recent)
+        if pause:
+            self.limit_requests(self.recent_pauses, REQUESTS_PER_SECOND)
+        else:
+            self.limit_ordinary(context.recent)
         if command in ("status", "history") and set(value) == {"id", "command"}:
             return self.read_only(value["id"], command)
         if command == "receipt" and set(value) == {"id", "command", "request_id"}:
@@ -157,6 +179,7 @@ class ManagementServer:
                 raise UnavailableError("management owner has changed")
         if set(value) != fields:
             raise SecurityError("management command is not supported")
+        context.may_have_executed = True
         try:
             result = await self.controller.commands.run(
                 lambda: self.controller.command(
@@ -187,13 +210,18 @@ class ManagementServer:
 
     # Reserve Pause capacity independently of dashboard requests and other controls.
     @staticmethod
-    def limit_requests(recent: deque[float]) -> None:
+    def limit_requests(recent: deque[float], capacity: int) -> None:
         now = time.monotonic()
         while recent and recent[0] <= now - 1:
             recent.popleft()
-        if len(recent) >= 30:
+        if len(recent) >= capacity:
             raise UnavailableError("management request rate exceeded")
         recent.append(now)
+
+    # One dashboard cannot spend another's allowance. Reconnecting still shares the aggregate cap.
+    def limit_ordinary(self, recent: deque[float]) -> None:
+        self.limit_requests(recent, REQUESTS_PER_SECOND)
+        self.limit_requests(self.recent, ORDINARY_CONNECTIONS * REQUESTS_PER_SECOND)
 
     # A failed journal read returns no guessed state; sent controls retain their separate unknown-outcome handling.
     def read_only(self, identifier: str, command: str, *, request_id: str | None = None) -> dict[str, Any]:
@@ -215,18 +243,35 @@ class ManagementServer:
             raise UnavailableError("management journal read is temporarily unavailable") from None
         return {"id": identifier, "ok": True, "result": result}
 
+    async def _answer(self, text: str | bytes, *, pause_only: bool, recent: deque[float]) -> str:
+        context = RequestContext(recent)
+        try:
+            response = await self.dispatch(text, pause_only=pause_only, context=context)
+            return json.dumps(response, allow_nan=False)
+        except SecurityError, DeniedError:
+            error = "invalid_request"
+        except RecoveryRequiredError, UnavailableError:
+            error = "not_ready"
+        except Exception:
+            _LOGGER.error("Unexpected management request failure")
+            error = "outcome_unknown" if context.may_have_executed else "not_ready"
+        response = {"ok": False, "error": error}
+        if context.identifier is not None:
+            response["id"] = context.identifier
+        return json.dumps(response)
+
     # The network boundary reports fixed classifications only; peer text and bearer credentials are never logged.
     async def handle(self, connection: ServerConnection) -> None:
         displaced = None
         priority = connection.subprotocol == PAUSE_SUBPROTOCOL
         reserved = priority
         if priority:
-            if self.pause_client is not None:
+            if len(self.pause_clients) >= PAUSE_CONNECTIONS:
                 await connection.close(1013, "Busy")
                 return
-            self.pause_client = connection
+            self.pause_clients.add(connection)
         else:
-            if len(self.clients) >= 4:
+            if len(self.clients) >= ORDINARY_CONNECTIONS:
                 displaced = next(iter(self.idle), None)
                 if displaced is None:
                     if self.legacy_pause_client is not None:
@@ -242,6 +287,7 @@ class ManagementServer:
         try:
             if displaced is not None:
                 await displaced.close(1013, "Idle connection replaced")
+            recent: deque[float] = deque()
             while priority or connection in self.clients:
                 if not reserved:
                     self.idle[connection] = None
@@ -255,22 +301,16 @@ class ManagementServer:
                     self.idle.pop(connection, None)
                 if not priority and connection not in self.clients:
                     return  # A displaced reader cannot admit work after releasing its slot.
-                try:
-                    response = await self.dispatch(text, pause_only=reserved)
-                except SecurityError, DeniedError:
-                    response = {"ok": False, "error": "invalid_request"}
-                except RecoveryRequiredError, UnavailableError:
-                    response = {"ok": False, "error": "not_ready"}
+                response = await self._answer(text, pause_only=reserved, recent=recent)
                 async with asyncio.timeout(5):
-                    await connection.send(json.dumps(response, allow_nan=False))
+                    await connection.send(response)
                 if reserved:
                     return
         except ConnectionClosed, TimeoutError:
             pass  # A client disappearing cannot cancel an accepted physical Stop or change requested ownership.
         finally:
             self.clients.discard(connection)
-            if self.pause_client is connection:
-                self.pause_client = None
+            self.pause_clients.discard(connection)
             if self.legacy_pause_client is connection:
                 self.legacy_pause_client = None
 

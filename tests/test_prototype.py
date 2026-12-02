@@ -501,6 +501,36 @@ def test_prototype_invalid_frames(raw: str | bytes) -> None:
         decode(raw)
 
 
+@pytest.mark.parametrize("side", ["charger", "vendor"])
+async def test_unreadable_input_keeps_pending_call_and_accepts_negative_reply(tmp_path, side):
+    rig = Rig(tmp_path / "journal.db")
+    await rig.boot()
+    await rig.cloud()
+    peer = getattr(rig.gateway, side)
+    sender = peer.sender
+    pending = asyncio.Event()
+    call_id = None
+
+    async def receive_call(raw):
+        nonlocal call_id
+        call_id = decode(raw)[1]
+        pending.set()
+
+    peer.sender = receive_call
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            call = tasks.create_task(peer.call("GetConfiguration", {}))
+            await pending.wait()
+            for raw in ("[]", '[5,"unreadable",{}]', b"[]", build_call("x" * 37, "Heartbeat", {})):
+                await rig.gateway.receive(side, raw)
+            assert not call.done()
+            await rig.gateway.receive(side, json.dumps([4, call_id, "InternalError", "temporarily unavailable"]))
+        assert call.result() == [4, call_id, "InternalError", "temporarily unavailable", {}]
+    finally:
+        peer.sender = sender
+        await rig.close()
+
+
 # Intent: a legitimate reused CALL counter after reconnect is distinct from a same-connection changed retry.
 # Why: retaining global request ids forever would prevent later valid charges.
 async def test_prototype_connection_epoch_allows_counter_reuse(tmp_path: Path) -> None:
@@ -515,6 +545,26 @@ async def test_prototype_connection_epoch_allows_counter_reuse(tmp_path: Path) -
     with pytest.raises(UnavailableError):
         await rig.gateway.receive("charger", build_call("old", "Heartbeat", {}), epoch=retired)
     await rig.close()
+
+
+async def test_identical_closed_start_report_keeps_original_receipt(tmp_path):
+    rig = Rig(tmp_path / "journal.db")
+    try:
+        await rig.boot()
+        await rig.cloud()
+        original = await rig.charger("original-start", "StartTransaction", START)
+        rig.vendor_result = {}
+        stop = {"transactionId": original[2]["transactionId"], "meterStop": 2000, "timestamp": "2026-01-01T01:00:00Z"}
+        assert (await rig.charger("original-stop", "StopTransaction", stop))[0] == 3
+        await rig.gateway.flush()
+        assert rig.store.next_delivery() is None
+        assert await rig.charger("original-start", "StartTransaction", START) == original
+        assert (await rig.charger("new-message", "StartTransaction", START))[2] == original[2]
+        assert rig.store.active() is None
+        later = START | {"timestamp": "2026-01-01T02:00:00Z"}
+        assert (await rig.charger("later-start", "StartTransaction", later))[2]["transactionId"] == 1002
+    finally:
+        await rig.close()
 
 
 # Intent: malformed observations are rejected before their outbox rows can block later valid history.

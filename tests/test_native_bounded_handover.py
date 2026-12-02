@@ -19,6 +19,7 @@ import pytest
 from ics_proxy_core import commands
 from ics_proxy_core.engine import native_bounded_handover, trial_handover_evidence
 from ics_proxy_core.engine.native_bounded import NativeBoundedSpec
+from ics_proxy_core.engine.native_faults import NativeContentError
 from ics_proxy_core.engine.rpc import UnavailableError
 from ics_proxy_core.engine.security import SecurityError, StaleEvidenceError
 from ics_proxy_core.engine.station import StationChoice
@@ -124,6 +125,28 @@ async def test_native_audit_rejects_changed_configuration_json_type(tmp_path, tl
         monkeypatch.setattr(rig.peer, "native", config_changes)
         with pytest.raises(StaleEvidenceError, match="configuration changed"):
             await rig.prepared.observer.observe_handover()
+
+
+@pytest.mark.parametrize("transient", [True, False])
+async def test_empty_native_session_requires_proof_of_change(tmp_path, tls, unused_tcp_port, monkeypatch, transient):
+    async with connected_bench(tmp_path, tls, unused_tcp_port) as rig:
+        original = rig.peer.native
+        reads = 0
+
+        def session_transition(key):
+            nonlocal reads
+            value = original(key)
+            if key == "SESSION":
+                reads += 1
+                if reads == 1 or not transient:
+                    value["saveData"]["sessionList"] = []
+            return value
+
+        monkeypatch.setattr(rig.peer, "native", session_transition)
+        expected = StaleEvidenceError if transient else NativeContentError
+        with pytest.raises(expected):
+            await rig.prepared.observer.observe_handover()
+        assert reads == 2
 
 
 # Intent: an admitted trial that never receives Boot can clean up using fresh closed native6 without inventing a hold.

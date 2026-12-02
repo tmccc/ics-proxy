@@ -45,10 +45,10 @@ def parse_env(text: str) -> dict[str, str]:
     return env
 
 
-# List the files to deploy relative to the integration folder: tracked and untracked-but-not-ignored, no caches.
+# List tracked files relative to the integration folder, including for an explicitly unchecked installation.
 def relative_files(root: Path = ROOT, integration: Path = INTEGRATION) -> list[str]:
     out = subprocess.run(
-        ["git", "ls-files", "-c", "-o", "--exclude-standard", "-z", "--", str(integration)],
+        ["git", "ls-files", "-c", "-z", "--", str(integration)],
         cwd=root,
         capture_output=True,
         check=True,
@@ -57,13 +57,13 @@ def relative_files(root: Path = ROOT, integration: Path = INTEGRATION) -> list[s
     return sorted(p[len(prefix) :] for p in out.split("\0") if p.startswith(prefix) and "__pycache__" not in p)
 
 
-# Stamp the commit and mark local tracked or untracked component code shipped by an unchecked deploy.
+# Stamp the commit and mark local changes to the tracked component code shipped by an unchecked install.
 def write_build_stamp(root: Path = ROOT, integration: Path = INTEGRATION) -> str:
     head = subprocess.run(
         ["git", "rev-parse", "--short", "HEAD"], cwd=root, capture_output=True, text=True, check=True
     ).stdout.strip()
     dirty = subprocess.run(
-        ["git", "status", "--porcelain", "--untracked-files=normal", "--", str(integration)],
+        ["git", "status", "--porcelain", "--untracked-files=no", "--", str(integration)],
         cwd=root,
         capture_output=True,
         text=True,
@@ -187,13 +187,14 @@ def deploy_container(
         raise SystemExit(error.returncode) from None
 
 
-# Resolve the optional restart confirmation before modifying the selected installation.
-def confirm_restart(assume_yes: bool, batch: bool) -> bool:
+# Confirm the installation and its requested restart before packaging or modifying the container.
+def confirm_install(assume_yes: bool, batch: bool, container: str, restart: bool) -> bool:
     if assume_yes:
         return True
-    if batch:
-        raise SystemExit("A batch restart also requires --yes.")
-    question = "Restart Home Assistant now? Its dashboards and automations will briefly be unavailable. [y/N] "
+    if batch or not sys.stdin.isatty():
+        raise SystemExit("An unattended installation requires --yes.")
+    action = "Install the iCS client and restart Home Assistant in" if restart else "Install the iCS client in"
+    question = f"{action} {container}? [y/N] "
     return input(question).strip().lower() == "y"
 
 
@@ -206,7 +207,7 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="show the plan, change nothing")
     parser.add_argument("--skip-checks", action="store_true", help="explicitly bypass release validation")
     parser.add_argument("--restart", action="store_true", help="validate the HA config and restart Home Assistant")
-    parser.add_argument("--yes", action="store_true", help="confirm --restart")
+    parser.add_argument("--yes", action="store_true", help="confirm the installation and any requested restart")
     parser.add_argument("--ha-api-config", type=Path, help="private configuration with token_file and optional port")
     parser.add_argument("--collection-executors", type=Path, help="trusted qualification collection executor map")
     args = parser.parse_args()
@@ -216,9 +217,11 @@ def main() -> int:
         files = set(relative_files(ROOT, INTEGRATION)) | {BUILD_FILE}
         print(f"Dry run: {args.domain}, container {args.container}, {len(files)} files; no changes")
         return 0
+    if not confirm_install(args.yes, args.batch, args.container, args.restart):
+        return 0
     selected = container_id(args.container)
     access = None
-    if args.restart and confirm_restart(args.yes, args.batch):
+    if args.restart:
         settings = ROOT / ".env"
         env = parse_env(settings.read_text()) if settings.exists() else {}
         access = restart_access(env, args.ha_api_config)

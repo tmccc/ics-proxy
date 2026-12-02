@@ -39,13 +39,14 @@ from tests.tls_support import tls as tls
 
 
 # Issue a real scheduled Start and leave the independent simulated charger drawing power.
-async def begin(test, clock):
+async def begin(test, clock, *, charger_cutoff=False):
     c, rig = test.controller, test.rig
     peer, bench = rig.peer, rig.bench
     await status(test, lambda value: value.get("local_hold_verified") is True)
     clock.now = MIDNIGHT
     await status(test, lambda value: bool(starts(rig)))
-    await c.charging.settle()
+    if not charger_cutoff:
+        await c.charging.settle()
     authorization = await bench.call(test.charger, uuid.uuid4().hex, "Authorize", {"idTag": OWNER_TAG})
     assert authorization[0] == 3 and authorization[2]["idTagInfo"]["status"] == "Accepted"
     report = START | {"idTag": OWNER_TAG, "timestamp": datetime.fromtimestamp(clock.now, UTC).isoformat()}
@@ -302,6 +303,34 @@ async def test_cutoff_uses_elapsed_time_after_scheduled_receipt_read(
             assert stops(bench) == [{"transactionId": local}]
 
 
+async def test_armed_owner_session_tolerates_small_midnight_rewind(tmp_path, tls, unused_tcp_port, monkeypatch):
+    async with overnight(tmp_path, tls, unused_tcp_port, monkeypatch, charger_cutoff=True) as (rig, clock):
+        async with connection(rig, "armed-midnight-rewind") as test:
+            c, j, bench = test.controller, test.session.journal, rig.bench
+            answer = bench.firmware.answer
+
+            def accept_cutoff(action, payload):
+                if action == "DataTransfer" and payload.get("messageId") == "delayStop":
+                    assert bench.firmware.effective_limit() == 0
+                    return {"status": "Accepted", "data": ""}
+                return answer(action, payload)
+
+            monkeypatch.setattr(bench.firmware, "answer", accept_cutoff)
+            local, _ = await begin(test, clock, charger_cutoff=True)
+            await c.charging.settle()
+            occurrence = j.get(LOCAL_SCHEDULE_OCCURRENCE)
+            assert c.local_schedule._current_charger_cutoff(occurrence)
+            assert c.charging.lease is None
+            clock.step_wall(MIDNIGHT - 0.5)
+            await c.tick()
+            assert not j.get(LOCAL_SCHEDULE_OCCURRENCE).get("cutoff_reached")
+            assert bench.firmware.effective_limit() == 6 and not stops(bench)
+            clock.step_wall(MIDNIGHT - 2)
+            await c.tick()
+            assert j.get(LOCAL_SCHEDULE_OCCURRENCE)["cutoff_reached"]
+            assert bench.firmware.effective_limit() == 0 and stops(bench) == [{"transactionId": local}]
+
+
 # Intent: replacement keeps elapsed cutoff authority across a wall rewind and handles uncomparable clock records.
 # Why: a positive budget observed under a different or unknown host clock cannot keep the exact session open.
 @pytest.mark.parametrize(
@@ -420,7 +449,6 @@ async def test_cutoff_restricts_issued_start_before_report(tmp_path, tls, unused
             # Only the wall clock crosses cutoff. The startup watchdog still has time on its own clock.
             clock.step_wall(MIDNIGHT + 6 * 3600)
             if first == "control-poll":
-
                 # Only the full native audit fails while the restrictive owner path remains available.
                 async def unavailable():
                     raise NativeTransportUnavailableError("transient loss at cutoff")

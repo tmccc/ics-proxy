@@ -8,10 +8,12 @@ import sqlite3
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from ics_proxy_core.engine import store
 from ics_proxy_core.engine.security import SecurityError
 from ics_proxy_core.engine.store import Journal, RecoveryRequiredError, fingerprint
 from ics_proxy_core.engine.trial_allocation import initialize_allocation, observe_history
@@ -48,6 +50,18 @@ def test_allocation_persists_without_reseeding(tmp_path: Path) -> None:
         assert journal.get("next_transaction") == 9000001 and journal.get("trial_allocation") == proof
         assert journal.start("different-token", START) == result
         assert journal.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == 1
+    finally:
+        journal.close()
+
+
+def test_committed_allocation_survives_wall_clock_rewind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    journal = prepared_ledger(tmp_path / "state.db")
+    try:
+        observed = time.time()
+        history = observe_history([{"transactionId": 2000}], journal.identity, "HW", observed)
+        initialize_allocation(journal, history, journal.identity, "HW")
+        monkeypatch.setattr(store, "time", SimpleNamespace(time=lambda: observed - 60, monotonic=time.monotonic))
+        assert journal.start("first-charge", START)["transactionId"] == 2001
     finally:
         journal.close()
 

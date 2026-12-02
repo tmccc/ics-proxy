@@ -36,6 +36,7 @@ from tools.managed_stop_incident import stop_incident_report  # noqa: E402
 from tools.trial_proxy import native_spec  # noqa: E402
 
 _SUPERVISION_POLL_SECONDS = 5
+_STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
 
 # The manager receives only short classified status; no protocol bodies, identities or credential paths are sent.
@@ -50,16 +51,6 @@ def notify(value: str) -> None:
             stream.sendto(value.encode(), address)
     except OSError:
         pass  # Running outside a manager must not break the independent charger receiver.
-
-
-# A responsive event loop stays supervised even during a bounded native read or ordinary vendor outage.
-async def watchdog(stopped: asyncio.Event) -> None:
-    while not stopped.is_set():
-        notify("WATCHDOG=1")
-        try:
-            await asyncio.wait_for(stopped.wait(), 5)
-        except TimeoutError:
-            pass
 
 
 # The extra mode input cannot alias any file the service writes or rotates.
@@ -135,9 +126,8 @@ async def serve(config_path: Path, spec_path: Path, management_path: Path | None
             except DeniedError, sqlite3.Error, OSError:
                 pass  # A completed/frozen cleanup already has no positive managed release authority.
 
-    for sig in (signal.SIGTERM, signal.SIGINT):
+    for sig in _STOP_SIGNALS:
         loop.add_signal_handler(sig, request_stop)
-    task = asyncio.create_task(watchdog(stopped))
     status_path = prepared.config.journal.with_suffix(".status.json")
     events_path = prepared.config.journal.with_suffix(".events.jsonl")
     started = time.time()
@@ -163,8 +153,6 @@ async def serve(config_path: Path, spec_path: Path, management_path: Path | None
 
     # Retire all service users and publish the final report before propagating caller cancellation.
     async def retire() -> bool:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
         notify("STOPPING=1\nSTATUS=Checking final charger hold")
         try:
             try:
@@ -197,7 +185,7 @@ async def serve(config_path: Path, spec_path: Path, management_path: Path | None
                         host_boottime(),
                     )
                 )
-            for sig in (signal.SIGTERM, signal.SIGINT):
+            for sig in _STOP_SIGNALS:
                 loop.remove_signal_handler(sig)
         return shutdown_uncertain
 
@@ -237,6 +225,9 @@ async def serve(config_path: Path, spec_path: Path, management_path: Path | None
                     await api.start()
                 except OSError:
                     pass  # Retry the optional loopback socket without retiring charger supervision.
+            # Start the manager's full watchdog interval immediately before bounded supervision work.
+            if not stopped.is_set():
+                notify("WATCHDOG=1")
             status = await controller.tick()
             checked_boottime = host_boottime()
             native_observed_boottime = status.pop("native_observed_boottime", None)
@@ -250,6 +241,9 @@ async def serve(config_path: Path, spec_path: Path, management_path: Path | None
                 writer.submit(saved_status(published, checked_boottime, native_observed_boottime))
             if reporting.previous != previous:
                 notify("STATUS=App/schedule control: " + str(published.get("state")))
+            # A stuck tick cannot renew the manager's watchdog until supervision makes progress.
+            if not stopped.is_set():
+                notify("WATCHDOG=1")
             try:
                 await asyncio.wait_for(stopped.wait(), _SUPERVISION_POLL_SECONDS)
             except TimeoutError:

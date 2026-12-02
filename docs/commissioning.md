@@ -160,10 +160,12 @@ direct observation of the charger’s cutoff while the proxy is offline.
 
 The [systemd example](../packaging/ics-proxy.service.example) runs the persistent service with a dedicated user,
 protected state files, and systemd watchdog support. Adapt the executable, checkout and configuration paths.
+Watchdog pings mark supervision progress. Each poll gets the configured watchdog interval to finish.
 Management settings use `host`, `port`, and `token_file` in a private JSON file. The host is `127.0.0.1`.
 The token file contains a JSON object with `token`, a private 64-character lowercase hexadecimal value.
 
-Choose an idle window to stop or restart the proxy. During a normal shutdown, it tries to stop any open session
+Choose an idle window to stop or restart the proxy. `SIGTERM`, `SIGINT`, and `SIGHUP` all request normal shutdown.
+During that shutdown, the proxy tries to stop any open session
 and verify both closure and zero output before exiting. If either check cannot be completed, the saved shutdown
 status reports `shutdown_uncertain`. Verify the actual charger state before assuming the session closed.
 
@@ -235,6 +237,10 @@ carry a valid timestamp that agrees with the native Stop time. The journal recor
 owns the session, the proxy verifies a zero offer and waits for iCS to acknowledge the recovered Stop before
 admitting another Start. Missing or contradictory history leaves the session awaiting a valid Stop.
 
+If a charger clock reset makes a new Start report identical to a closed session's original report, the proxy
+replays the earlier transaction ID. A new OCPP message ID alone cannot distinguish a new session from a retry.
+Correct the charger's clock before retrying the charge and check the local session history for the new Start.
+
 Choose the tool that matches the recorded issue. Start with `--help` and `check` to verify the inputs. For a
 command or report, `inspect` shows the exact candidate after the service has stopped.
 
@@ -278,6 +284,13 @@ report as acknowledged before checking whether history repair is available.
 When an uncertain vendor Start and its ambiguous delivery overlap with missing original history,
 acknowledge the history omission first. The acknowledgement retains the unresolved command and
 delivery for their separate reconciliation. Both steps require the existing verified zero hold.
+
+If the host and charger clocks disagreed when a legacy scheduled Start attempt fault was recorded,
+`acknowledge_native_history.py inspect-start-attempts` shows the saved fault and candidate attempt digests
+with their original clock readings. Use the same private config and native specification inputs with the service stopped.
+Independently confirm which charger attempt caused that specific fault before running
+`reconcile-start-attempts --confirm-start-attempt <fault-digest> <attempt-digest>`. If you cannot
+identify the matching attempt, keep the fault for further investigation.
 
 ## Roll back software
 

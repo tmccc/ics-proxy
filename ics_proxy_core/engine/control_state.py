@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 
+from ..constants import MANAGED_DEFAULT_CURRENT_A
+
 if TYPE_CHECKING:
     from .store import Journal
 
@@ -96,7 +98,10 @@ class ControlAuthority:
 
     # Fresh native admission deliberately replaces the previous record, as its original admission did.
     def admit(self) -> None:
-        self._write(ControlState({"owner": "local", "inhibit": True, "uncertain": False}))
+        state = ControlState({"owner": "local", "inhibit": True, "uncertain": False})
+        if self.journal.get("managed_mode"):
+            state = state.changed(resume_limit=MANAGED_DEFAULT_CURRENT_A)
+        self._write(state)
 
     # Restrictive recovery keeps the caller's exact preimage, including old tickets and unknown evidence fields.
     def hold(self, base: dict[str, Any], *, uncertain: bool = True, start_pending: bool | None = None) -> None:

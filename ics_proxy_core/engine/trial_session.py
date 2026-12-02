@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..constants import HUB_PROFILE_ID
+from ..constants import HUB_PROFILE_ID, MANAGED_DEFAULT_CURRENT_A
 from .command_processor import CommandPriority
 from .gateway import Gateway
 from .local_control import join_retirement, recover_unreported_local_start
@@ -398,7 +398,9 @@ class TrialSession:
             return None
         change = j.current_change.read()
         selected = (
-            change.value.get("previous_a", 6) if change.selecting else j.get("control", {}).get("resume_limit", 6)
+            change.value.get("previous_a", MANAGED_DEFAULT_CURRENT_A)
+            if change.selecting
+            else j.get("control", {}).get("resume_limit", MANAGED_DEFAULT_CURRENT_A)
         )
         if (
             type(selected) not in (int, float)

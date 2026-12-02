@@ -189,7 +189,10 @@ class ProxyClient:
             raise ProxyError("The local charger proxy could not be reached or authenticated") from None
         if response == {"id": identifier, "ok": False, "error": "outcome_unknown"}:
             raise UnknownCommandOutcomeError(_UNKNOWN_OUTCOME)
-        if command == "receipt" and response == {"ok": False, "error": "not_ready"}:
+        if command == "receipt" and response in (
+            {"ok": False, "error": "not_ready"},
+            {"id": identifier, "ok": False, "error": "not_ready"},
+        ):
             raise ReceiptUnavailableError("The saved command result is temporarily unavailable")
         if (
             not isinstance(response, dict)

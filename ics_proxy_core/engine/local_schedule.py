@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 NATIVE_OCCURRENCE = "managed_native_schedule_occurrence"
 SCHEDULE_CUTOFF = "schedule_cutoff"
 _SCHEDULE_CLOSURE = "managed_local_schedule_native_closure"
+_PRE_WINDOW_REWIND_SECONDS = 1
 
 
 class ScheduleCloudReturnedError(DeniedError):
@@ -621,16 +622,29 @@ class LocalSchedule:
             or self._elapsed(occurrence, time.time())
         )
 
-    # Keep the exact occurrence eligible only inside its wall window and within its original elapsed budget.
+    # Keep the original elapsed and wall cutoffs, with bounded clock jitter for an already protected session.
     def _elapsed(self, occurrence: dict[str, Any], now: float) -> bool:
         request = occurrence["request"]
         if occurrence.get("cutoff_reached") is True:
             return True
         window = occurrence["window"]
-        if self.expired_request != request and window["starts_at"] <= now < window["ends_at"]:
+        if self.expired_request != request and now < window["ends_at"]:
             deadline = self._elapsed_deadline(occurrence)
-            if deadline is not None and time.monotonic() < deadline:
-                return False
+            elapsed = time.monotonic()
+            if deadline is not None and elapsed < deadline:
+                if now >= window["starts_at"]:
+                    return False
+                original_wall = window["ends_at"] - (deadline - elapsed)
+                local = occurrence.get("local")
+                if (
+                    window["starts_at"] <= original_wall
+                    and 0 < original_wall - now <= _PRE_WINDOW_REWIND_SECONDS
+                    and self.controller.charging.lease is None
+                    and local == self.journal.active()
+                    and self.journal.is_owner_session(local)
+                    and self._current_charger_cutoff(occurrence)
+                ):
+                    return False
         self.expired_request = request
         self._retain_cutoff(occurrence)
         return True
