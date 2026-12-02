@@ -382,6 +382,8 @@ async def test_session_stop_shares_the_vendor_wire_in_either_order(
             assert bool(binding.get("dispatched")) == (first == "local")
             assert bool(binding.get("joined")) == (first == "vendor")
             assert (await coordinator.client.request("receipt", request_id=identifier))["state"] == "running"
+            # Publish the controller poll after the vendor Stop's independent native read.
+            published = await controller.tick()
             await coordinator.async_refresh()
             assert hass.states.get(session).state == "on" and not request.done()
             assert journal.active() == local and bench.firmware.active == local
