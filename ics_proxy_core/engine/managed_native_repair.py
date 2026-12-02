@@ -3,21 +3,28 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from .managed_denial_faults import denial_source_fault
 from .managed_intent import RELEASE_PAUSE_ACK, retire_pause_ack, saved_pause_ack
 from .native_faults import NativeContentError
-from .native_history import ORIGINAL_HISTORY_OMISSION, MissingOriginalHistoryError
+from .native_history import ORIGINAL_HISTORY_OMISSION, MissingOriginalHistoryError, inspect_history
 from .store import Journal, RecoveryRequiredError, encoded, fingerprint
+
+if TYPE_CHECKING:
+    from .native_bounded import NativeBoundedSpec
+    from .trial_handover_evidence import HandoverEvidence
+    from .trial_resources import ResourceBook
 
 AUDITS = "managed_native_repair_audits"
 REVOCATIONS = "managed_native_repair_revocations"
+RETRIED_AUDIT = "managed_native_repair_retried_audit"
 ACK = RELEASE_PAUSE_ACK
 Outcome = Literal["validated", "availability", "superseded", "readiness", "measurement", "strict"]
 
@@ -79,6 +86,83 @@ def repair_pending(journal: Journal, fault: dict[str, Any]) -> bool:
 def audit_pending(journal: Journal, fault: dict[str, Any]) -> bool:
     rows = journal.get(AUDITS, {})
     return not isinstance(rows, dict) or fingerprint(fault) in rows
+
+
+# Identify only complete versioned audit records bound to the installed fault and its exact lineage.
+def _interrupted_audits(journal: Journal) -> dict[str, dict[str, Any]]:
+    fault, audits = journal.fault.read({}), journal.get(AUDITS, {})
+    if not fault or not isinstance(audits, dict) or repair_revoked(journal, fault):
+        return {}
+    candidates = {}
+    for source in repair_sources(journal, fault):
+        key = fingerprint(source)
+        if key not in audits:
+            continue
+        audit = audits[key]
+        if (
+            not isinstance(audit, dict)
+            or audit.keys()
+            != {
+                "version",
+                "attempt",
+                "fault",
+                "acknowledgement",
+                "original_native_failure",
+                "authority",
+                "sequence",
+                "epoch",
+                "boot",
+                "revision",
+            }
+            or type(audit.get("version")) is not int
+            or audit["version"] != 1
+            or audit.get("fault") != source
+            or not isinstance(audit.get("attempt"), str)
+            or re.fullmatch(r"[0-9a-f]{32}", audit["attempt"]) is None
+            or not isinstance(audit.get("authority"), str)
+            or not audit["authority"]
+            or any(type(audit[name]) is not int or audit[name] < 0 for name in ("sequence", "epoch", "revision"))
+            or not (audit["boot"] is None or isinstance(audit["boot"], str) and audit["boot"])
+            or source == fault
+            and audit["original_native_failure"] != journal.get("managed_native_failure")
+        ):
+            raise RecoveryRequiredError("interrupted native audit preimage does not match the retained fault")
+        candidates[fingerprint(audit)] = audit
+    return candidates
+
+
+# Stopped-service inspection exposes only the digest needed to acknowledge the exact unknown audit.
+def interrupted_audit_digests(journal: Journal) -> list[str]:
+    return sorted(_interrupted_audits(journal))
+
+
+# Start a new audit only after a separate owner confirms the exact unknown outcome and current original zero.
+def retry_interrupted_audit(
+    journal: Journal, book: ResourceBook, spec: NativeBoundedSpec, native: HandoverEvidence, audit_digest: str
+) -> dict[str, Any]:
+    from .managed_recovery_zero import require_paused_owned_zero
+
+    with journal.atomic():
+        audit = _interrupted_audits(journal).get(audit_digest)
+        fault = journal.fault.read({})
+        if (
+            audit is None
+            or not journal.phase.read().held
+            or not native.is_fresh(5)
+            or journal.active() is not None
+            or journal.control.read().values.get("start_pending")
+        ):
+            raise RecoveryRequiredError("retry requires the exact interrupted audit at a fresh paused zero")
+        require_paused_owned_zero(journal, book, spec, native)
+        inspect_history(journal, spec.digest, list(native.history), False)
+        key = fingerprint(audit["fault"])
+        journal.put(AUDITS, {key_: value for key_, value in journal.get(AUDITS).items() if key_ != key})
+        journal.put(
+            RETRIED_AUDIT,
+            {"audit": audit, "current_fault": fault, "native_digest": native.digest, "outcome": "unknown"},
+        )
+        retire_pause_ack(journal, fault)
+    return {"audit_retry_enabled": True, "fault_cleared": False, "new_pause_required": True, "charging_started": False}
 
 
 @dataclass(frozen=True)

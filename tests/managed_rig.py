@@ -73,7 +73,7 @@ class CloudReplyPeer:
             info = getattr(self.bench, "stop_info", None)
             result = getattr(self.bench, "stop_result", None)
             if getattr(self.bench, "stop_error", False):
-                raw = build_call_error(frame[1], "InternalError", "synthetic cloud refusal")
+                raw = build_call_error(frame[1], "PropertyConstraintViolation", "synthetic cloud refusal")
             elif result is not None:
                 raw = build_call_result(frame[1], result)
             elif info is not None:

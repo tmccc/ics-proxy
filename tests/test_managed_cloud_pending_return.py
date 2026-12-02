@@ -37,6 +37,7 @@ async def test_unbound_cloud_start_explains_health_without_retiring_debt(
         before = j.db.total_changes, list(b.rig.bench.device_calls)
         detail = snapshot(c, status)
         assert "cloud_start_pending" in detail["blockers"]
+        assert ("cloud_start_grant_expired" in detail["blockers"]) is expired
         now = time.time()
         health = health_snapshot(healthy_status(now) | status | {"checked_at": now}, now)
         assert health["healthy"] is False and health["local_healthy"] is False

@@ -9,6 +9,7 @@ from .managed_start_delivery import ATTEMPTS, RETRIES
 from .managed_stop_delivery import approved_stop_metadata
 from .policy import DeniedError
 from .store import Delivery, Journal, RecoveryRequiredError, encoded
+from .transient_delivery import can_retry_call_error
 
 
 # StopTransaction confirms delivery with an empty object or optional authorization metadata.
@@ -108,7 +109,7 @@ class DeliveryReply:
             return True
         if self.answer[0] != 3:
             if self.action != "StartTransaction":
-                return False
+                return item is not None and can_retry_call_error(journal, item, self.answer)
             errors = journal.get(RETRIES, {}).get(self.token, {}).get("errors", 0)
             return type(errors) is int and 0 <= errors < ATTEMPTS - 1
         result = self.answer[2]

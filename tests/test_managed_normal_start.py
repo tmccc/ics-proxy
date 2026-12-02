@@ -10,11 +10,13 @@ import time
 import uuid
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from websockets.asyncio.client import connect
 
+from ics_proxy_core.engine import managed_charging
 from ics_proxy_core.engine.managed import ManagedController
 from ics_proxy_core.engine.managed_api import ManagementServer, ManagementSettings
 from ics_proxy_core.engine.policy import DeniedError
@@ -186,6 +188,26 @@ async def test_normal_start_reply_requires_exact_confirmation(tmp_path, tls, unu
         assert j.get("local_start_receipt")["stage"] == "issued"
         assert c.requests.receipt(request)["state"] == "uncertain"
         assert test.rig.bench.firmware.effective_limit() == 0
+
+
+# Intent: a successful normal Start keeps time for the matching physical session to be verified.
+async def test_accepted_normal_start_can_confirm_past_admission_deadline(tmp_path, tls, unused_tcp_port, monkeypatch):
+    async with owner_rig(tmp_path, tls, unused_tcp_port, monkeypatch, startup=3) as test:
+        c = test.controller
+        request = uuid.uuid4().hex
+        c.command(request, "start", c.requests.intent().revision)
+        lease = c.charging.lease
+        assert lease is not None
+        original_deadline = lease.deadline
+        await c.charging.settle()
+        assert c.charging.state()["start_rpc_accepted"] is True
+        assert lease.deadline > original_deadline
+        local = await positive_flow(test)
+        past_admission = (original_deadline + lease.deadline) / 2
+        monkeypatch.setattr(managed_charging, "time", SimpleNamespace(time=time.time, monotonic=lambda: past_admission))
+        assert (await healthy(c))["power_w"] > 0
+        assert c.charging.lease is None and c.requests.receipt(request)["state"] == "completed"
+        await natural_stop(test, local)
 
 
 # Intent: a transient write refusal does not interrupt an exact running local Start.

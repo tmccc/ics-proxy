@@ -4,19 +4,62 @@
 import asyncio
 import copy
 import json
+import time
 from contextlib import AsyncExitStack
+from types import SimpleNamespace
 
 import pytest
 
+from ics_proxy_core.engine import recovery_control
 from ics_proxy_core.engine.managed import ManagedController
-from ics_proxy_core.engine.recovery_contracts import FailureKind, WireReply
+from ics_proxy_core.engine.recovery_contracts import FailureKind, Prerequisite, WireReply
 from tests.handover_helpers import crash
-from tests.managed_rig import introduced, managed_session, starts
+from tests.managed_rig import healthy, introduced, managed_session, starts
 from tests.native_schedule_support import timer_bench
 from tests.runtime_rig import until
 from tests.tls_support import tls as tls
 
 pytestmark = pytest.mark.asyncio
+
+
+# Intent: an otherwise matching ordinary source that ages out after an accepted write can recover at verified zero.
+async def test_accepted_ordinary_release_retries_after_source_ages(tmp_path, tls, unused_tcp_port, monkeypatch):
+    async with timer_bench(tmp_path, tls, unused_tcp_port) as b, AsyncExitStack() as replacements:
+        await b.c.charging.close()
+        await crash(b.session)
+        b.session = managed_session(b.rig)
+        await b.session.start()
+        b.c = ManagedController(b.session)
+        b.sock = await replacements.enter_async_context(b.rig.charger(b.session))
+        await introduced(b.rig, b.session, b.sock, "age-after-acknowledgement")
+        c, g, j = b.c, b.session.gateway, b.session.journal
+        offset = 0.0
+        attempts = []
+        original_hook = b.rig.bench.before_reply
+        monkeypatch.setattr(
+            recovery_control, "time", SimpleNamespace(time=time.time, monotonic=lambda: time.monotonic() + offset)
+        )
+
+        async def age_source_after_positive(action, payload):
+            nonlocal offset
+            limit = c.current.selected()
+            if not attempts and action == "SetChargingProfile" and b.device.effective_limit() == limit:
+                assert g.controls.release_attempt is not None
+                attempts.append(g.controls.release_attempt)
+                offset = 5.1
+            if original_hook is not None:
+                await original_hook(action, payload)
+
+        monkeypatch.setattr(b.rig.bench, "before_reply", age_source_after_positive)
+        await c.tick()
+        [attempt] = attempts
+        result = attempt.result()
+        assert result.pending is not None and result.pending.reason is Prerequisite.SOURCE_EXPIRED
+        assert result.effects.positive_reply is WireReply.ACCEPTED and result.effects.zero_verified
+        assert b.device.effective_limit() == 0 and j.get("managed_control_fault") is None
+        offset = 0
+        assert (await healthy(c))["station_ceiling_a"] == c.current.selected()
+        assert not b.stops() and not starts(b.rig)
 
 
 # Intent: a positive profile applied before an unsent composite remains a possible effect after verified rollback.

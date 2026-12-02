@@ -153,7 +153,7 @@ async def test_return_with_pending_stop_ack(tmp_path, tls, unused_tcp_port, monk
                 async with asyncio.timeout(5):
                     await release_ack.wait()
                 if outcome == "rejected":
-                    raw = build_call_error(frame[1], "InternalError", "synthetic rejected Stop")
+                    raw = build_call_error(frame[1], "PropertyConstraintViolation", "synthetic rejected Stop")
             await self.connection.send(raw)
 
     # Use the existing independent backend through this transport-only gate.

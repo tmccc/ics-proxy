@@ -123,6 +123,7 @@ def reject_stop_reply(j: Journal, item: Delivery, response: Any, *, reason: str)
         if changed:
             j.put(PROOFS, records)
         j.put(REJECTION, rejection)
+        j.db.execute("DELETE FROM transient_delivery_retries WHERE token=?", (item.token,))
         j.db.execute("UPDATE outbox SET state='rejected' WHERE token=?", (item.token,))
         rejected = j.next_delivery()
         assert rejected is not None

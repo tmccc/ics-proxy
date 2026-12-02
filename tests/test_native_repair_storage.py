@@ -4,27 +4,35 @@
 import copy
 import sqlite3
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 import pytest
 
+from ics_proxy_core.engine.managed import ManagedController
 from ics_proxy_core.engine.managed_diagnostics import snapshot
+from ics_proxy_core.engine.managed_intent import saved_pause_ack
 from ics_proxy_core.engine.managed_native_repair import (
     ACK,
     AUDITS,
+    RETRIED_AUDIT,
     REVOCATIONS,
     NativeRepairAudits,
+    interrupted_audit_digests,
     repair_pending,
     repair_revoked,
     retire_history_omission_revocations,
+    retry_interrupted_audit,
 )
 from ics_proxy_core.engine.managed_release_recovery import recoverable_fault
 from ics_proxy_core.engine.native_faults import NativeContentError
 from ics_proxy_core.engine.native_history import MissingOriginalHistoryError
 from ics_proxy_core.engine.store import Journal, RecoveryRequiredError, fingerprint
+from ics_proxy_core.engine.trial_resources import ResourceBook
+from ics_proxy_core.engine.trial_session import open_native_journal
 from tests.current_rig import release_bench
-from tests.managed_rig import healthy, starts
-from tests.test_managed_release_recovery import explicit_release_pause
+from tests.handover_helpers import crash
+from tests.managed_rig import healthy, introduced, managed_session, starts
+from tests.test_managed_release_recovery import explicit_release_pause, recover_then_return
 from tests.test_ordinary_legacy_transport_recovery import legacy_fault
 from tests.tls_support import tls as tls
 
@@ -143,6 +151,63 @@ def test_repair_failed_outcome_retry_or_replacement(tmp_path, failure, outcome, 
         assert j.get("managed_control_fault") == fault and j.get("managed_native_failure") == diagnostic
     finally:
         j.close()
+
+
+# Intent: retry a real interrupted audit under exclusive offline ownership and fresh original zero.
+# Why: recovery needs a new Pause and cannot inherit a lost verdict or an old acknowledgement.
+async def test_interrupted_native_audit_retries_only_after_explicit_offline_check(
+    tmp_path, tls, unused_tcp_port, monkeypatch
+):
+    async with release_bench(tmp_path, tls, unused_tcp_port, 6) as b:
+        c, old, rig = b.c, b.session, b.rig
+        fault = await legacy_fault(b, "NativeTransportUnavailableError")
+        await explicit_release_pause(b)
+        assert saved_pause_ack(old.journal) is not None
+        audit = c.native.repair_audits.begin(
+            c.native.authority(),
+            c.native.read_sequence + 1,
+            old.gateway._charger_epoch,
+            old.gateway.boot_observation,
+            old.gateway.controls._revision,
+        ).value()
+        await crash(old)
+
+        config, spec = rig.prepared.config, rig.spec
+        with closing(open_native_journal(config.journal, config.identity, spec, require_existing=True)) as journal:
+            digest = fingerprint(audit)
+            assert interrupted_audit_digests(journal) == [digest]
+            book = ResourceBook(journal, rig.prepared.baseline)
+            native = await rig.prepared.observer.observe_handover()
+            with pytest.raises(RecoveryRequiredError, match="exact interrupted audit"):
+                retry_interrupted_audit(journal, book, spec, native, "0" * 64)
+            original = rig.peer.configuration["untouched"]
+            rig.peer.configuration["untouched"] = "independent contradiction"
+            try:
+                contradictory = await rig.prepared.observer.observe_handover()
+                with pytest.raises(NativeContentError):
+                    retry_interrupted_audit(journal, book, spec, contradictory, digest)
+            finally:
+                rig.peer.configuration["untouched"] = original
+            assert interrupted_audit_digests(journal) == [digest] and saved_pause_ack(journal) is not None
+            native = await rig.prepared.observer.observe_handover()
+            assert retry_interrupted_audit(journal, book, spec, native, digest)["new_pause_required"]
+            assert journal.fault.read({}) == fault and saved_pause_ack(journal) is None
+            assert journal.get(RETRIED_AUDIT) == {
+                "audit": audit,
+                "current_fault": fault,
+                "native_digest": native.digest,
+                "outcome": "unknown",
+            }
+            assert not repair_pending(journal, fault) and not repair_revoked(journal, fault)
+
+        b.session = managed_session(rig)
+        await b.session.start()
+        b.c = ManagedController(b.session)
+        async with rig.charger(b.session) as charger:
+            await introduced(rig, b.session, charger, "repair-audit-replacement-boot")
+            assert (await b.c.tick())["state"] == "attention"
+            assert b.session.journal.fault.read() == fault and rig.bench.firmware.effective_limit() == 0
+            await recover_then_return(b)
 
 
 # Intent: a strict outcome for an old fault cannot invalidate a different installed fault and acknowledgement.

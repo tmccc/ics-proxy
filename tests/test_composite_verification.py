@@ -8,7 +8,8 @@ from typing import Any
 
 import pytest
 
-from ics_proxy_core.engine.composite import FutureScheduleError, verify_composite
+from ics_proxy_core.engine import schedule_clock
+from ics_proxy_core.engine.composite import CompositeCoverageError, FutureScheduleError, verify_composite
 from ics_proxy_core.engine.rpc import UnavailableError
 
 START = datetime(2026, 11, 8, 16, 38, 45, tzinfo=UTC)
@@ -40,9 +41,34 @@ def test_observed_future_offset_preserves_exact_coverage() -> None:
     assert caught.value.ahead_seconds == pytest.approx(0.154274)
     verify_composite(result(), 6, START)
     verify_composite(result(), 6, START + timedelta(seconds=59, microseconds=999999))
-    with pytest.raises(UnavailableError) as expired:
+    with pytest.raises(CompositeCoverageError) as expired:
         verify_composite(result(), 6, START + timedelta(seconds=60))
     assert not isinstance(expired.value, FutureScheduleError)
+
+
+# Intent: a host clock step cannot immediately change the basis for charger replies and ceiling checks.
+def test_charger_reply_clock_preserves_bounded_synchronized_holdover(monkeypatch):
+    wall, elapsed, synchronized = START, 500.0, True
+
+    class WallClock:
+        @staticmethod
+        def now(_zone):
+            return wall
+
+    monkeypatch.setattr(schedule_clock, "datetime", WallClock)
+    monkeypatch.setattr(schedule_clock, "host_boottime", lambda: elapsed)
+    monkeypatch.setattr(schedule_clock, "host_clock_blocker", lambda: None if synchronized else "clock_unsynchronized")
+    clock = schedule_clock.ChargerReplyClock()
+    assert clock.now() == START and clock.source == "synchronized"
+    synchronized = False
+    elapsed += 10
+    wall -= timedelta(hours=6)
+    assert clock.now() == START + timedelta(seconds=10) and clock.source == "holdover"
+    verify_composite(result(), 6, clock.now())
+
+    elapsed += schedule_clock.CHARGER_CLOCK_HOLDOVER_SECONDS
+    assert clock.now() == wall and clock.source == "unverified"
+    assert schedule_clock.ChargerReplyClock().now() == wall
 
 
 # Intent: unsafe limits, malformed coverage and invalid phase counts are not retryable clock jitter.

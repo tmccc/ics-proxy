@@ -33,6 +33,8 @@ if TYPE_CHECKING:
     from .store import Journal
     from .trial_handover_evidence import HandoverEvidence
 
+NORMAL_START_CONFIRMATION_SECONDS = 15
+
 
 @dataclass(frozen=True)
 class TimedStartSource:
@@ -392,10 +394,14 @@ class StartLifecycle:
             or receipt.get("stage") != "accepted"
         ):
             raise RecoveryRequiredError("owned Start publication was superseded")
+        state = j.get("managed_test_charge", {})
+        if lease.normal:
+            confirmation = min(NORMAL_START_CONFIRMATION_SECONDS, lease.startup_budget)
+            state["hard_deadline_epoch"] = max(state["hard_deadline_epoch"], time.time() + confirmation)
         j.put(
             "managed_test_charge",
             {
-                **j.get("managed_test_charge", {}),
+                **state,
                 "state": "awaiting_power",
                 "start_rpc_accepted": True,
                 "revision": intent.revision,
@@ -407,6 +413,9 @@ class StartLifecycle:
     def committed(self, lease: ChargeLease, publication: StartPublication) -> None:
         if lease.normal:
             lease.revision, lease.mode = publication.intent.revision, publication.intent.mode
+            confirmation = min(NORMAL_START_CONFIRMATION_SECONDS, lease.startup_budget)
+            lease.deadline = max(lease.deadline, time.monotonic() + confirmation)
+            lease.hard_deadline = max(lease.hard_deadline, lease.deadline)
 
     # One exact failed request's metadata remains alongside its critical management outcome.
     def fail_preflight(self, identifier: str, cause: dict[str, Any]) -> None:

@@ -85,7 +85,9 @@ class StartReplyBench(mp.OwnerBench):
             elif action == "StopTransaction":
                 mode = self.stop_replies.pop(0) if self.stop_replies else "accepted"
                 if mode == "error":
-                    await connection.send(build_call_error(token, "InternalError", "synthetic Stop refusal"))
+                    await connection.send(
+                        build_call_error(token, "PropertyConstraintViolation", "synthetic Stop refusal")
+                    )
                     continue
                 matches = [
                     entry

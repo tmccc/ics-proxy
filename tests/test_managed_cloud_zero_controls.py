@@ -8,6 +8,7 @@ import uuid
 import pytest
 
 from ics_proxy_core.commands import PURPOSE_TX, set_charging_profile
+from ics_proxy_core.engine.gateway import REQUESTS_PER_PEER
 from tests import managed_rig as mp
 from tests.charge_rig import ChargeRig, positive_flow
 from tests.cloud_start_helpers import StartReplyBench
@@ -192,12 +193,16 @@ async def test_stop_survives_full_ordinary_request_queue(tmp_path, tls, unused_t
             monkeypatch.setattr(charger, "send", hold_read)
             readers = [
                 asyncio.create_task(rig.bench.cloud_call(f"held-read-{index}", "GetConfiguration", {}))
-                for index in range(32)
+                for index in range(REQUESTS_PER_PEER)
             ]
             stop = None
             sent = len(rig.bench.device_calls)
             try:
-                await until(lambda: held_reply is not None and len(gateway._tasks) == 32)
+                await until(
+                    lambda: held_reply is not None and len(gateway._ordinary_tasks["vendor"]) == REQUESTS_PER_PEER
+                )
+                heartbeat = await rig.bench.call(charger, "heartbeat-at-vendor-capacity", "Heartbeat", {})
+                assert heartbeat[0] == 3 and "currentTime" in heartbeat[2]
                 if source == "charger":
                     body = {"transactionId": local, "meterStop": 1100, "timestamp": "2026-01-01T00:01:00Z"}
                     result = await rig.bench.call(charger, "saturated-real-stop", "StopTransaction", body)
@@ -209,7 +214,10 @@ async def test_stop_survives_full_ordinary_request_queue(tmp_path, tls, unused_t
                         rig.bench.cloud_call("saturated-app-stop", "RemoteStopTransaction", {"transactionId": vendor})
                     )
                     await until(
-                        lambda: "vendor" in gateway._reserved_stops and len(gateway.charger.gate._waiting) == 32
+                        lambda: (
+                            "vendor" in gateway._reserved_stops
+                            and len(gateway.charger.gate._waiting) == REQUESTS_PER_PEER
+                        )
                     )
             finally:
                 if held_reply is not None:

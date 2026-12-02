@@ -14,6 +14,7 @@ EMPTY_BOOTSTRAP_TABLES = frozenset(
         "outbox",
         "delivery_replies",
         "delivery_reply_authorization",
+        "transient_delivery_retries",
         "mutations",
         "vendor_command_scope",
         "vendor_profile_effects",
@@ -24,6 +25,7 @@ EMPTY_BOOTSTRAP_TABLES = frozenset(
         "inbound_receipts",
         "transaction_clock_discontinuities",
         "rejected_observations",
+        "rejected_meter_payloads",
     }
 )
 

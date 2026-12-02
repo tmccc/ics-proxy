@@ -6,11 +6,13 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from ics_proxy_core import commands
+from ics_proxy_core.engine import authorisation
 from ics_proxy_core.engine.gateway import decode
 from ics_proxy_core.engine.policy import DeniedError, Policy
 from ics_proxy_core.engine.rpc import Peer, UnavailableError
@@ -171,6 +173,32 @@ async def test_vendor_tag_expiry_and_actual_refusal(tmp_path: Path) -> None:
     ] == "Rejected"
     assert not rig.gateway.authorisation.allows("NEW_APP_TAG")
     await rig.close()
+
+
+# Intent: changing wall time cannot revoke or extend a grant while its original process owns the elapsed deadline.
+# Why: a grant may authorize only its real interval, and timing out does not prove the physical command was abandoned.
+async def test_vendor_start_grant_uses_its_elapsed_interval(tmp_path, monkeypatch):
+    wall, elapsed = 1000.0, 100.0
+    clock = SimpleNamespace(time=lambda: wall, monotonic=lambda: elapsed)
+    monkeypatch.setattr(authorisation, "time", clock)
+    rig = Rig(tmp_path / "journal.db", Policy(trust_vendor_start_tags=True, vendor_tag_ttl_s=60))
+    try:
+        grants = rig.gateway.authorisation
+        token = grants.reserve("NEW_APP_TAG", prepared=True)
+        elapsed += 45
+        wall += 3600
+        assert grants.allows("NEW_APP_TAG", issuing=token)
+        grants.issue(token)
+        elapsed += 59
+        wall += 3600
+        assert grants.allows("NEW_APP_TAG") and not grants.expired_pending()
+        elapsed += 1
+        wall -= 7200
+        assert not grants.allows("NEW_APP_TAG") and grants.expired_pending()
+        with pytest.raises(ConflictError):
+            grants.reserve("ANOTHER_TAG")
+    finally:
+        await rig.close()
 
 
 # Intent: SQLite failure before send returns an error without forwarding any uncertain charger mutation.

@@ -78,7 +78,7 @@ class ObservationTLS:
                 "DiagnosticsStatusNotification",
             ):
                 self.reject_report = False
-                await connection.send(build_call_error(frame[1], "InternalError", "synthetic report refusal"))
+                await connection.send(build_call_error(frame[1], "NotSupported", "synthetic report refusal"))
                 continue
             answer = {}
             if action == "BootNotification":

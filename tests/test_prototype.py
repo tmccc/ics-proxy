@@ -13,13 +13,13 @@ from typing import Any
 import pytest
 
 from ics_proxy_core import commands
-from ics_proxy_core.engine.gateway import decode
+from ics_proxy_core.engine.gateway import REQUESTS_PER_PEER, decode
 from ics_proxy_core.engine.local_control import ControlSupersededError
 from ics_proxy_core.engine.policy import DeniedError, Policy
 from ics_proxy_core.engine.rpc import UnavailableError
 from ics_proxy_core.engine.store import ConflictError, Journal, RecoveryRequiredError
 from ics_proxy_core.frames import build_call, build_call_error, build_call_result
-from tests.prototype_rig import START, Rig
+from tests.prototype_rig import BOOT, START, Rig
 
 
 # Intent: local start, limit and stop remain usable without a cloud transport.
@@ -44,6 +44,56 @@ async def test_prototype_local_control_without_cloud(tmp_path: Path) -> None:
     ]
     assert not rig.vendor_frames
     await rig.close()
+
+
+# Intent: saturated ordinary charger work cannot displace Boot or lose the next bounded refusal.
+async def test_charger_capacity_keeps_boot_and_queued_refusals(tmp_path, monkeypatch):
+    rig = Rig(tmp_path / "journal.db")
+    gateway = rig.gateway
+    await rig.boot()
+    previous_boot = gateway.boot_observation
+    gateway.charger.timeout = 2
+    sender = gateway.charger.sender
+    assert sender is not None
+    release_ordinary = asyncio.Event()
+    refusal_waiting, release_refusal = asyncio.Event(), asyncio.Event()
+    boot_sent = asyncio.Event()
+
+    async def hold_replies(raw):
+        frame = decode(raw)
+        if frame[1].startswith("ordinary-"):
+            await release_ordinary.wait()
+        elif frame[1] == "refused-first":
+            refusal_waiting.set()
+            await release_refusal.wait()
+        await sender(raw)
+        if frame[1] == "boot-at-capacity":
+            boot_sent.set()
+
+    monkeypatch.setattr(gateway.charger, "sender", hold_replies)
+    try:
+        for index in range(REQUESTS_PER_PEER):
+            await gateway.receive("charger", build_call(f"ordinary-{index}", "Heartbeat", {}))
+        await gateway.receive("charger", build_call("refused-first", "Heartbeat", {}))
+        await asyncio.wait_for(refusal_waiting.wait(), 1)
+        await gateway.receive("charger", build_call("refused-second", "Heartbeat", {}))
+        await gateway.receive("charger", build_call("boot-at-capacity", "BootNotification", BOOT))
+        await asyncio.wait_for(boot_sent.wait(), 1)
+        assert gateway.boot_observation is not None and gateway.boot_observation != previous_boot
+        assert len(gateway._ordinary_tasks["charger"]) == REQUESTS_PER_PEER
+        assert gateway.failures == ["ChargerRequestCapacity", "ChargerRequestCapacity"]
+        release_refusal.set()
+        release_ordinary.set()
+        await gateway.drain()
+        assert [frame[:3] for frame in rig.charger_frames if frame[0] == 4] == [
+            [4, "refused-first", "OccurrenceConstraintViolation"],
+            [4, "refused-second", "OccurrenceConstraintViolation"],
+        ]
+        assert [frame for frame in rig.charger_frames if frame[1] == "boot-at-capacity"][0][2]["status"] == "Accepted"
+    finally:
+        release_refusal.set()
+        release_ordinary.set()
+        await rig.close()
 
 
 # Intent: a crash after commit but before local ACK yields the same local transaction on retry.

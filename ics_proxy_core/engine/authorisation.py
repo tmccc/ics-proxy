@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from typing import Any
 
 from .auth_info import tag_key
 from .store import ConflictError, Journal
@@ -15,6 +16,29 @@ class VendorAuthorisation:
     # Persist only a tag digest, one pending start and its expiry; the normal transaction owns its actual tag.
     def __init__(self, journal: Journal, ttl: int) -> None:
         self.journal, self.ttl = journal, ttl
+        self._deadline: tuple[str, float, float] | None = None
+
+    # Keep the durable wall expiry for replacement and use elapsed time while this process owns the grant.
+    def _save_timed(self, grant: dict[str, Any], token: str) -> None:
+        expires, deadline = time.time() + self.ttl, time.monotonic() + self.ttl
+        self.journal.put("vendor_start_grant", {**grant, "expires": expires})
+        self._deadline = token, expires, deadline
+
+    def _unexpired(self, grant: dict[str, Any]) -> bool:
+        expires = grant.get("expires")
+        if not isinstance(expires, (int, float)) or isinstance(expires, bool):
+            return False
+        elapsed = self._deadline
+        if elapsed is not None and elapsed[:2] == (grant.get("token"), expires):
+            return time.monotonic() < elapsed[2]
+        return expires > time.time()
+
+    def _pending(self, grant: dict[str, Any]) -> bool:
+        return (
+            bool(grant)
+            and grant.get("local") is None
+            and self.journal.outcomes.status(grant.get("mutation")) != "Rejected"
+        )
 
     # Arm one authenticated start before forwarding so a nested Authorize can be answered without deadlock.
     def reserve(self, tag: str, *, prepared: bool = False) -> str:
@@ -22,25 +46,24 @@ class VendorAuthorisation:
         if previous and previous.get("local") is None:
             raise ConflictError("an earlier vendor start is still awaiting a transaction")
         token = uuid.uuid4().hex
-        self.journal.put(
-            "vendor_start_grant",
+        self._save_timed(
             {
                 "digest": tag_key(tag),
-                "expires": time.time() + self.ttl,
                 "token": token,
                 **({"prepared": True} if prepared else {}),
             },
+            token,
         )
         return token
 
     # Expiry cannot finish a Start's lifecycle. An actual refusal can.
     def pending(self) -> bool:
+        return self._pending(self.journal.get("vendor_start_grant", {}))
+
+    # An expired grant still owns unresolved command evidence, but it can no longer authorize a new session.
+    def expired_pending(self) -> bool:
         grant = self.journal.get("vendor_start_grant", {})
-        return (
-            bool(grant)
-            and grant.get("local") is None
-            and self.journal.outcomes.status(grant.get("mutation")) != "Rejected"
-        )
+        return self._pending(grant) and grant.get("prepared") is not True and not self._unexpired(grant)
 
     # A grant authorises only its bounded pending start or the currently open transaction bound to that grant.
     def allows(self, tag: str, *, issuing: str | None = None) -> bool:
@@ -52,9 +75,7 @@ class VendorAuthorisation:
         ):
             return False
         local = grant.get("local")
-        return (local is None and grant.get("expires", 0) > time.time()) or (
-            local is not None and self.journal.active() == local
-        )
+        return (local is None and self._unexpired(grant)) or (local is not None and self.journal.active() == local)
 
     # Only the actual wire owner can make its prepared grant available to incoming charger reports.
     def issue(self, token: str) -> None:
@@ -62,7 +83,7 @@ class VendorAuthorisation:
         if grant.get("token") != token or grant.get("prepared") is not True:
             raise ConflictError("vendor Start no longer owns the prepared authorization grant")
         grant.pop("prepared")
-        self.journal.put("vendor_start_grant", grant)
+        self._save_timed(grant, token)
 
     # Bind once; a subsequent transaction cannot reuse the pending grant after its original session stops.
     def consume(self, tag: str, local: int) -> None:

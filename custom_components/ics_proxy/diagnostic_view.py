@@ -17,6 +17,10 @@ REASONS = {
     "cloud_start_pending": (
         "A manufacturer cloud Start is awaiting its matching session; further controls remain blocked."
     ),
+    "cloud_start_grant_expired": (
+        "A cloud Start's authorization expired while its charger outcome was still unresolved. "
+        "Use the vendor Start reconciliation procedure before trying again."
+    ),
     "charger_disconnected": "The charger connection is unavailable.",
     "owner_session_closure_pending": (
         "The proxy is waiting for the charger reports to confirm the local session is closed."

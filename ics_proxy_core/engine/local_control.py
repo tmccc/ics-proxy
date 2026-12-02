@@ -19,7 +19,7 @@ from ..constants import HUB_PROFILE_ID
 from ..frames import Frame
 from .command_outcomes import transaction_reply_status
 from .command_processor import CommandPriority, CommandProcessor
-from .composite import ExcessiveCompositeError, FutureScheduleError, verify_composite
+from .composite import CompositeCoverageError, ExcessiveCompositeError, FutureScheduleError, verify_composite
 from .connection_scope import CloudAttemptScope
 from .control_decisions import ControlDecisions, ProveStop, StopReplyUnconfirmedError, StopZeroEvidence
 from .incident_observation import IncidentObservation, ObservationKind, ObservedReply
@@ -139,6 +139,8 @@ class LocalControl:
         self.boot = boot
         self.command_processor: CommandProcessor | None = None
         self._confirmed: tuple[int, str | None, float] | None = None
+        self.composite_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+        self.composite_time_outside_coverage = False
         self._revision = 0
         self._operations: set[asyncio.Task[Any]] = set()
         self._completions: set[asyncio.Task[Any]] = set()
@@ -422,7 +424,7 @@ class LocalControl:
                         verification = await call("GetCompositeSchedule", commands.get_composite_schedule(1, 60))
                 except TimeoutError:
                     raise UnavailableError("composite verification retry budget expired") from None
-            completed_at = datetime.now(UTC)
+            completed_at = self.composite_clock()
             if isinstance(verification, NotSent):
                 return verification.pending
 
@@ -431,7 +433,12 @@ class LocalControl:
                 decision = check()
                 if isinstance(decision, Pending):
                     return decision
-                verify_composite(verification.frame, limit, completed_at)
+                try:
+                    verify_composite(verification.frame, limit, completed_at)
+                except CompositeCoverageError:
+                    self.composite_time_outside_coverage = True
+                    raise
+                self.composite_time_outside_coverage = False
                 return None
 
             try:

@@ -4,6 +4,11 @@
 
 - Let a fresh session Stop reach a charger that is still drawing after an earlier Stop lost its reply or had no effect.
 - Send an exact-session protective Stop when shutdown cannot set zero current and the charger status read is unavailable.
+- Retry transient iCS errors on exact Stop and transaction meter reports, and retain rejected meter samples for diagnosis.
+- Preserve charger Boot, replies and reserved Stops when ordinary requests fill either peer's handler queue.
+- Recover interrupted native audits with fresh closed-zero proof and show when an unresolved vendor Start grant has expired.
+- Leave time to verify an accepted normal Start, and keep verified zero recoverable after an unsent Return or an expired source reading.
+- Use a bounded synchronized clock holdover in charger replies and report composite schedules outside present coverage.
 
 ## 0.3.0-rc8
 

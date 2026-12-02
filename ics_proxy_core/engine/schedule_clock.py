@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from functools import cache
 from pathlib import Path
 from typing import Literal
@@ -13,6 +14,32 @@ from uuid import UUID
 from .store import fingerprint
 
 type ClockBlocker = Literal["clock_unsynchronized", "clock_check_unavailable"]
+
+CHARGER_CLOCK_HOLDOVER_SECONDS = 30 * 60
+
+
+class ChargerReplyClock:
+    """Keep a short elapsed-time reference for the mandatory OCPP currentTime field."""
+
+    def __init__(self) -> None:
+        self._anchor: tuple[float, datetime] | None = None
+        self.source = "unobserved"
+
+    def now(self) -> datetime:
+        wall, elapsed = datetime.now(UTC), host_boottime()
+        if host_clock_blocker() is None:
+            self._anchor = (elapsed, wall) if elapsed is not None else None
+            self.source = "synchronized"
+            return wall
+        if self._anchor is not None and elapsed is not None:
+            sampled, trusted = self._anchor
+            age = elapsed - sampled
+            if 0 <= age <= CHARGER_CLOCK_HOLDOVER_SECONDS:
+                self.source = "holdover"
+                return trusted + timedelta(seconds=age)
+        # A cold offline Boot still needs a time field to keep the charger available for restrictive control.
+        self.source = "unverified"
+        return wall
 
 
 def host_clock_epoch() -> str | None:

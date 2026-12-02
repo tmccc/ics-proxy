@@ -276,6 +276,7 @@ class RecoveryControl:
             "boot": g.boot_observation,
             "epoch": g._charger_epoch,
             "observed_at": native.physical.observed_at,
+            "observed_monotonic": native.observed_monotonic,
             "native_digest": native.digest,
         }
         try:
@@ -401,7 +402,6 @@ class RecoveryControl:
             and c.native.introduced_epoch != g._charger_epoch
             or introduced
             and c.native.introduced_revision != g.controls._revision
-            or not 0 <= time.time() - source.get("observed_at", 0) <= 5
             or j.get("trial_preservation_fault")
             or j.get("trial_inventory_fault")
             or g.vendor_write_evidence().unresolved
@@ -417,6 +417,9 @@ class RecoveryControl:
                 Prerequisite.SOURCE, "ordinary continuation awaits fresh source and reconciled owner authority"
             )
         c.native.spec.require_boot(j.get("boot"))
+        observed = source.get("observed_monotonic")
+        if type(observed) not in (int, float) or not 0 <= time.monotonic() - observed <= 5:
+            return Pending(Prerequisite.SOURCE_EXPIRED, "ordinary continuation awaits a new source observation")
         return ALLOW
 
     # Native and journal source observations must still identify the same transaction at this effect boundary.

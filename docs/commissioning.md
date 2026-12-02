@@ -130,6 +130,12 @@ or unsynchronized clock blocks a new automatic Start. When the host loses its ti
 synchronization while its estimated maximum error grows. With an initial estimate near zero and no further updates,
 the kernel limit is reached in about nine hours. The actual interval depends on the clock service and its error
 estimate. A local time source can keep synchronization available during an internet outage.
+
+Boot and Heartbeat replies carry a clock reading. If the host loses synchronization while the proxy is running,
+the proxy can use up to 30 minutes of elapsed time from its last synchronized reading for the replies and composite
+checks. Charger protocol diagnostics distinguish synchronized time, holdover, and an unverified host clock.
+Composite checks still require present-time coverage. If charger and host clocks disagree, the protocol diagnostics
+can report that the reply falls outside that coverage.
 See the [Linux timekeeping code](https://github.com/torvalds/linux/blob/master/kernel/time/ntp.c).
 
 The proxy holds charging at zero while it opens the session. It uses the exact charger transaction number
@@ -250,6 +256,19 @@ python -B tools/reconcile_managed_debt.py inspect --config /etc/ics-proxy/proxy.
 Reconciliation requires a stopped service, exclusive access to its journal, a verified closed session at zero
 output, and independent evidence for the specific issue. Keep a private state backup before writing
 reconciliation records.
+
+If diagnostics report `native_audit_outcome_unknown`, put the charger in a verified zero hold and stop the
+service. Run `acknowledge_native_history.py inspect-native-audit` with the same private config and native
+specification inputs, then `retry-native-audit --audit-digest <digest>` for the interrupted audit. The retry
+checks the original installation and zero independently. It preserves the unknown audit and any recorded
+strict refusal. Restart the proxy and request a fresh Pause to acknowledge the retained fault before returning
+to app or schedule control.
+
+If `cloud_start_grant_expired` appears, the tag's temporary permission has expired while the charger's Start
+outcome is still outstanding. The proxy counts the grant's interval from dispatch using elapsed time within
+the running process. An accepted Start may still produce a delayed physical session, so use the supported
+`reconcile_managed_debt.py inspect --kind vendor-start` procedure when no matching session arrives. Verify the
+exact command's outcome independently before reconciling it.
 
 If a recorded history fault was caused only by missing records and those records have all returned unchanged,
 the history tool can clear that exact fault while keeping strict history checking in place. If startup finds

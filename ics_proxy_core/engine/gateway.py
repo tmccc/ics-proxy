@@ -11,6 +11,7 @@ import json
 import sqlite3
 import time
 import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import ExitStack, suppress
 from datetime import UTC, datetime
@@ -50,6 +51,7 @@ from .observation_receipts import ObservationReceipts
 from .plans import PlanBook
 from .policy import DeniedError, Policy, integer, number
 from .rpc import InboundCache, Peer, RegistrationDeferredError, Sender, UnavailableError, profile_status, reply_as
+from .schedule_clock import ChargerReplyClock
 from .security import SecurityError
 from .start_handoff import NativeStartReport as NativeStartReport
 from .start_handoff import OwnedStartResult, PrepareScheduledStop, StartHandoff
@@ -63,6 +65,8 @@ from .store import (
     encoded,
     fingerprint,
 )
+from .transient_delivery import defer_after_call_error
+from .transient_delivery import retry_deferred as report_retry_deferred
 from .vendor_read_recovery import recover_legacy_vendor_read
 
 if TYPE_CHECKING:
@@ -70,6 +74,7 @@ if TYPE_CHECKING:
 
 PROFILE_COMMANDS = frozenset({"SetChargingProfile", "ClearChargingProfile"})
 DEFAULT_VENDOR_INTERVAL = 60
+REQUESTS_PER_PEER = 32
 
 
 class UnreadableFrameError(DeniedError):
@@ -182,9 +187,11 @@ class Gateway:
         self.command_processor: CommandProcessor | None = None
         self.charger = Peer("local", timeout)
         self.vendor = Peer("vendor", timeout)
+        self.charger_clock = ChargerReplyClock()
         self.controls = LocalControl(
             journal, self.charger, self.policy, lambda: self._charger_epoch, lambda: self.boot_observation
         )
+        self.controls.composite_clock = self.charger_clock.now
         self.authorisation = VendorAuthorisation(journal, self.policy.vendor_tag_ttl_s)
         self.auth_info = InfoBook(journal, protected_tags=self.policy.allowed_tags)
         self.start_reports: StartReports | None = None
@@ -193,9 +200,11 @@ class Gateway:
             self.controls.authorize = self._local_start_allowed
         self.controls.owner_start_seconds = self.owner_start_seconds
         self._tasks: set[asyncio.Task[None]] = set()
+        self._ordinary_tasks: dict[str, set[asyncio.Task[None]]] = {"charger": set(), "vendor": set()}
         self._boot_response: asyncio.Task[None] | None = None
         self._reserved_stops: dict[str, asyncio.Task[None]] = {}
         self._refusals: dict[str, asyncio.Task[None]] = {}
+        self._queued_refusals: dict[str, deque[tuple[int, str]]] = {"charger": deque(), "vendor": deque()}
         self._flush_lock = asyncio.Lock()
         self._boot_lock = asyncio.Lock()
         self._vendor_ready = False
@@ -214,6 +223,7 @@ class Gateway:
         self._inbound = InboundCache(journal=journal)
         self._observations = ObservationReceipts(journal)
         self._start_retry_waits: dict[str, tuple[str, float]] = {}
+        self._report_retry_waits: dict[str, tuple[float, float]] = {}
         self.failures: list[str] = []
 
     # Install the same decision queue on both peers and the existing local command owner.
@@ -352,6 +362,8 @@ class Gateway:
         for task in replies:
             task.cancel()
         await asyncio.gather(*replies, return_exceptions=True)
+        for pending in self._queued_refusals.values():
+            pending.clear()
         self.decide(self.retry_reply_writes, priority=CommandPriority.RESTRICT)
 
     # Drain request handlers and their independent refusal replies in deterministic offline tests.
@@ -387,7 +399,8 @@ class Gateway:
         if boot:
             self._start_boot_response(current_epoch, str(frame[1]), frame[3])
             return
-        reserved = len(self._tasks) >= 32
+        ordinary = self._ordinary_tasks[side]
+        reserved = len(ordinary) >= REQUESTS_PER_PEER
         stop = frame[2] == ("StopTransaction" if side == "charger" else "RemoteStopTransaction")
         if reserved and (not stop or side in self._reserved_stops):
             self._refuse_call(side, current_epoch, frame[1], "OccurrenceConstraintViolation", "request queue is full")
@@ -419,15 +432,34 @@ class Gateway:
         self._tasks.add(task)
         if reserved:
             self._reserved_stops[side] = task
+        else:
+            ordinary.add(task)
         task.add_done_callback(self._finished)
 
-    # Limit refusals to one waiting send per peer while the reader keeps matching replies.
+    # Own one refusal sender and a bounded queue per peer so matching replies never waits for a send.
     def _refuse_call(self, side: str, epoch: int, token: str, code: str, detail: str) -> None:
-        if side in self._refusals:
+        if code == "OccurrenceConstraintViolation":
+            self._record_failure(f"{side.capitalize()}RequestCapacity")
+        pending = self._queued_refusals[side]
+        if len(pending) >= REQUESTS_PER_PEER:
+            self._record_failure(f"{side.capitalize()}RefusalCapacity")
             return
-        task = asyncio.create_task(self._send_reply(side, epoch, build_call_error(token, code, detail)))
+        pending.append((epoch, build_call_error(token, code, detail)))
+        previous = self._refusals.get(side)
+        if previous is not None and not previous.done():
+            return
+        task = asyncio.create_task(self._send_refusals(side))
         self._refusals[side] = task
         task.add_done_callback(self._finished)
+
+    async def _send_refusals(self, side: str) -> None:
+        pending = self._queued_refusals[side]
+        while pending:
+            epoch, reply = pending.popleft()
+            try:
+                await self._send_reply(side, epoch, reply)
+            except (OSError, UnavailableError) as error:
+                self._record_failure(type(error).__name__)
 
     # Deduplicate a peer's requests before execution and never send old replies onto a replacement connection.
     async def _answer(
@@ -493,11 +525,11 @@ class Gateway:
 
     # Retire old proof on arrival and give the bounded send its own task so the reader can receive other replies.
     def _start_boot_response(self, epoch: int, token: str, payload: dict[str, Any]) -> None:
-        # Withdrawal, admission and persistence are one turn, even if no handler slot is available.
+        # Boot has its own slot. Withdrawal and admission still belong to the same decision.
         def prepare() -> tuple[Sender | None, str, str | None] | None:
             self._require_epoch("charger", epoch)
             self._retire_boot_proof()
-            if len(self._tasks) >= 32 or (self._boot_response is not None and not self._boot_response.done()):
+            if self._boot_response is not None and not self._boot_response.done():
                 self._boot_retry.set()
                 return None
             text = self._boot_reply(token, payload)
@@ -553,6 +585,8 @@ class Gateway:
     # Retrieve task exceptions without logging frame bodies, identities or credentials.
     def _finished(self, task: asyncio.Task[None]) -> None:
         self._tasks.discard(task)
+        for ordinary in self._ordinary_tasks.values():
+            ordinary.discard(task)
         if self._boot_response is task:
             self._boot_response = None
         for group in (self._reserved_stops, self._refusals):
@@ -698,7 +732,11 @@ class Gateway:
             return build_call_error(token, "InternalError", "outcome unavailable; success was not confirmed")
         return build_call_result(
             token,
-            {"status": "Accepted", "interval": 60, "currentTime": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")},
+            {
+                "status": "Accepted",
+                "interval": 60,
+                "currentTime": self.charger_clock.now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+            },
         )
 
     # Recheck the sender's generation in the turn that writes its report.
@@ -758,7 +796,7 @@ class Gateway:
         self, token: str, action: str, payload: dict[str, Any], observation_generation: int | None
     ) -> dict[str, Any]:
         if action == "Heartbeat":
-            return {"currentTime": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")}
+            return {"currentTime": self.charger_clock.now().strftime("%Y-%m-%dT%H:%M:%SZ")}
         if action == "Authorize":
             tag = payload.get("idTag")
             allowed = self._tag_allowed(tag)
@@ -1542,8 +1580,9 @@ class Gateway:
                     self.decide(lambda: self.journal.outcomes.retain_delivery(None))
                     return
                 item = head
-                if self.journal.outcomes.delivery_reply is None and retry_deferred(
-                    self.journal, item, self._start_retry_waits
+                if self.journal.outcomes.delivery_reply is None and (
+                    retry_deferred(self.journal, item, self._start_retry_waits)
+                    or report_retry_deferred(self.journal, item, self._report_retry_waits)
                 ):
                     return
                 payload = dict(item.payload)
@@ -1800,6 +1839,8 @@ class Gateway:
     def _record_delivery_reply(self, item: Delivery, reply: DeliveryReply) -> str:
         answer = reply.answer
         if answer[0] != 3:
+            if defer_after_call_error(self.journal, item, answer, self._report_retry_waits):
+                return "deferred"
             if item.action in OBSERVATION_ACTIONS:
                 self.journal.reject_observation(item, str(answer[2]))
                 return "acknowledged"

@@ -23,9 +23,15 @@ def awaiting_known_stops(journal: Journal) -> bool:
     return not awaiting_owner_start(journal) and _known_stops(journal, ("queued", "inflight"))
 
 
-# A recovered Stop still requires acknowledgement before the charger can open another session.
+# Recovered or refused Stops still require acknowledgement before the charger can open another session.
 def queued_known_stops(journal: Journal) -> bool:
-    return not journal.pending_recovered_cloud_stop() and _known_stops(journal, ("queued",))
+    return (
+        not journal.pending_recovered_cloud_stop()
+        and not journal.db.execute(
+            "SELECT 1 FROM transient_delivery_retries JOIN outbox USING(token) WHERE action='StopTransaction' LIMIT 1"
+        ).fetchone()
+        and _known_stops(journal, ("queued",))
+    )
 
 
 # Apply the same exact Stop and observation checks with the caller's allowed delivery states.

@@ -71,7 +71,7 @@ class ScriptedCloud(CloudReplyPeer):
             await self.bench.stop_gates[frame[1]].wait()
             mode = self.bench.stop_modes.get(frame[1], getattr(self.bench, "default_stop_mode", "bad0"))
             if mode == "error":
-                raw = build_call_error(frame[1], "InternalError", "independent changed Stop refusal")
+                raw = build_call_error(frame[1], "PropertyConstraintViolation", "independent changed Stop refusal")
             elif mode in ("bad0", "bad1"):
                 raw = build_call_result(frame[1], {"idTagInfo": {"status": "invalid-" + mode}})
             else:

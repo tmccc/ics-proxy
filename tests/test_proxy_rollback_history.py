@@ -243,6 +243,8 @@ async def test_migrated_snapshot_requires_intact_history_and_later_pause(
                 "auth_info_order",
                 "auth_denial_replies",
                 "delivery_reply_authorization",
+                "transient_delivery_retries",
+                "rejected_meter_payloads",
                 "vendor_command_scope",
             ):
                 assert db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is None

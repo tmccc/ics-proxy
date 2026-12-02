@@ -47,6 +47,10 @@ class JournalStartBusy(sqlite3.OperationalError):
     """The journal's write lock was busy before the requested transaction started."""
 
 
+# Keep a smaller archive of raw meter samples alongside the routine rejection digest ledger.
+REJECTED_METER_CAPACITY = 256
+
+
 # Encode deterministically and reject non-finite JSON before anything is accepted.
 def encoded(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -221,6 +225,9 @@ class Journal:
             CREATE TABLE IF NOT EXISTS delivery_reply_authorization(
                 token TEXT PRIMARY KEY REFERENCES delivery_replies(token) ON DELETE CASCADE,
                 sequence INTEGER NOT NULL, observed REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS transient_delivery_retries(
+                token TEXT PRIMARY KEY REFERENCES outbox(token) ON DELETE CASCADE,
+                identity TEXT NOT NULL, errors INTEGER NOT NULL, next_epoch REAL NOT NULL, reply_digest TEXT NOT NULL);
             CREATE TRIGGER IF NOT EXISTS retire_delivery_reply AFTER UPDATE OF state ON outbox
                 WHEN NEW.state!='inflight' BEGIN DELETE FROM delivery_replies WHERE token=NEW.token; END;
             CREATE TABLE IF NOT EXISTS mutations(
@@ -236,6 +243,9 @@ class Journal:
             CREATE TABLE IF NOT EXISTS rejected_observations(
                 token TEXT PRIMARY KEY,action TEXT NOT NULL,digest TEXT NOT NULL,local INTEGER,
                 code TEXT,prior_state TEXT NOT NULL,recorded_at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS rejected_meter_payloads(
+                token TEXT PRIMARY KEY REFERENCES rejected_observations(token) ON DELETE CASCADE,
+                vendor INTEGER NOT NULL, payload TEXT NOT NULL);
         """)
         columns = {row[1] for row in self.db.execute("PRAGMA table_info(transactions)")}
         for name in ("start_info", "stop_info"):
@@ -962,6 +972,23 @@ class Journal:
             )
             # Routine wire replies rotate independently of the records used by operator recovery proofs.
             if not legacy:
+                vendor = (
+                    self.vendor_id(item.transaction)
+                    if item.action == "MeterValues"
+                    and type(item.transaction) is int
+                    and item.payload.get("transactionId") == item.transaction
+                    else None
+                )
+                if vendor is not None:
+                    self.db.execute(
+                        "INSERT INTO rejected_meter_payloads VALUES(?,?,?)", (item.token, vendor, encoded(item.payload))
+                    )
+                    self.db.execute(
+                        "DELETE FROM rejected_meter_payloads WHERE token IN("
+                        "SELECT token FROM rejected_meter_payloads JOIN rejected_observations USING(token) "
+                        "ORDER BY rejected_observations.rowid DESC LIMIT -1 OFFSET ?)",
+                        (min(self.capacity, REJECTED_METER_CAPACITY),),
+                    )
                 self.db.execute(
                     "DELETE FROM rejected_observations WHERE prior_state='inflight' AND rowid<=(SELECT rowid "
                     "FROM rejected_observations WHERE prior_state='inflight' ORDER BY rowid DESC LIMIT 1 OFFSET ?)",

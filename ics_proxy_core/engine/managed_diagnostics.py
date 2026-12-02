@@ -65,7 +65,12 @@ def worker_state(worker: Any) -> str:
 def protocol_snapshot(c: ManagedController) -> dict[str, Any]:
     runtime, gateway = c.session.runtime.status, c.session.gateway
     return {
-        "charger": {"rpc": gateway.charger.diagnostics.snapshot(), "fault": runtime.charger_fault.snapshot()},
+        "charger": {
+            "rpc": gateway.charger.diagnostics.snapshot(),
+            "fault": runtime.charger_fault.snapshot(),
+            "reply_clock": gateway.charger_clock.source,
+            "composite_time_outside_coverage": gateway.controls.composite_time_outside_coverage,
+        },
         "cloud": {"rpc": gateway.vendor.diagnostics.snapshot(), "fault": runtime.vendor_fault.snapshot()},
         "reconnects": runtime.reconnects,
         "connection_attempts": runtime.vendor_attempts,
@@ -206,6 +211,7 @@ def snapshot(c: ManagedController, status: dict[str, Any], now: float | None = N
             (status.get("fault") == "current_update_pending", "current_update_pending"),
             (status.get("fault") == "start_operation_pending", "start_operation_pending"),
             (gateway.authorisation.pending(), "cloud_start_pending"),
+            (gateway.authorisation.expired_pending(), "cloud_start_grant_expired"),
             (status.get("charger_connected") is False, "charger_disconnected"),
             (owner_closure_pending, "owner_session_closure_pending"),
             (status.get("cloud_connected") is False, "cloud_disconnected"),

@@ -12,7 +12,11 @@ from .rpc import UnavailableError
 STATION_COMPOSITE_FAULT = "station_composite_current_exceeded"
 
 
-class FutureScheduleError(UnavailableError):
+class CompositeCoverageError(UnavailableError):
+    """An otherwise usable schedule does not cover the reply time."""
+
+
+class FutureScheduleError(CompositeCoverageError):
     """An otherwise valid bounded schedule has not begun at the actual response-completion instant."""
 
     # Retain only the numeric offset, never protocol bodies, identities or peer exception messages.
@@ -81,6 +85,6 @@ def verify_composite(frame: Frame, limit: float, completed_at: datetime) -> None
             raise UnavailableError("future schedule exceeds the requested ceiling")
         raise FutureScheduleError(-age)
     if age >= schedule["duration"]:
-        raise UnavailableError("composite schedule has already ended")
+        raise CompositeCoverageError("composite schedule has already ended")
     if exceeds_limit:
         raise ExcessiveCompositeError("effective current exceeds the requested ceiling")

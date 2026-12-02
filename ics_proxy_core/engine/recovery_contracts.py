@@ -18,6 +18,7 @@ class Prerequisite(Enum):
 
     NATIVE = "native"
     SOURCE = "source"
+    SOURCE_EXPIRED = "source_expired"
     LIFECYCLE = "lifecycle"
     CLOUD = "cloud"
     CLOUD_ACK = "cloud_ack"
