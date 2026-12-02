@@ -47,10 +47,13 @@ def test_observed_future_offset_preserves_exact_coverage() -> None:
 
 
 # Intent: a host clock step cannot immediately change the basis for charger replies and ceiling checks.
+# Intent: Project synchronized time across a later wall-clock step and expire the holdover.
+# Why: A stale or unverified clock must be visible in charger protocol diagnostics.
 def test_charger_reply_clock_preserves_bounded_synchronized_holdover(monkeypatch):
     wall, elapsed, synchronized = START, 500.0, True
 
     class WallClock:
+        # Move the wall clock independently of elapsed time around synchronization loss.
         @staticmethod
         def now(_zone):
             return wall

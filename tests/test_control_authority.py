@@ -83,6 +83,8 @@ def test_claim_retains_ceiling_and_independent_evidence(stopping):
     assert fresh.values["resume_limit"] == 32
 
 
+# Intent: Apply the same 6 A default when reading and claiming a managed current selection.
+# Why: A missing selection must not turn a first claim into a higher current request.
 async def test_missing_current_selection_defaults_to_six_only_for_managed_control(tmp_path):
     rig = Rig(tmp_path / "state.db", Policy(max_current_a=32))
     try:
@@ -98,17 +100,22 @@ async def test_missing_current_selection_defaults_to_six_only_for_managed_contro
         await rig.close()
 
 
+# Intent: Require two ownerless Stops with different guards to check their own authority.
+# Why: Joining on action alone can skip a caller’s guard and report the wrong result.
 async def test_unscoped_stops_with_different_guards_do_not_join(tmp_path, monkeypatch):
     rig = Rig(tmp_path / "state.db")
     pending = asyncio.Event()
     observations = []
 
+    # Record the authority checks on the first Stop.
     def first_guard():
         pass
 
+    # Record a separate guard so a shared result cannot hide skipped authorization.
     def second_guard():
         pass
 
+    # Hold the first Stop open while the second request tests join eligibility.
     async def observed_stop(_epoch, ticket, _boot, _pending, _local, guard, *_evidence):
         observations.append((ticket, guard))
         await pending.wait()

@@ -154,6 +154,8 @@ class StopZeroEvidence(Protocol):
 
     def stop_no_draw_verified(self, local: int) -> bool: ...
 
+    def stop_draw_observed_at(self, local: int) -> float | None: ...
+
 
 class StopDecision(Enum):
     """A Stop can send, use an acknowledgement, wait, or find the target no longer active."""
@@ -2399,6 +2401,7 @@ class ControlDecisions:
         reuse: _StopReuse = _StopReuse.RECORDED,
         session_only: bool = False,
         reuse_session_history: bool = False,
+        reuse_recent_acceptance: bool = False,
     ) -> StopDecision:
         # Read the exact report and reply in the same queued decision as the latest draw evidence.
         def decide() -> StopDecision:
@@ -2409,7 +2412,7 @@ class ControlDecisions:
                 # While the connector may draw, an old reply only describes the old request.
                 boot = self.control.boot()
                 if boot is not None:
-                    if self.journal.outcomes.recent_stop_acceptance(session.local, boot) is not None:
+                    if reuse_recent_acceptance:
                         return StopDecision.ACCEPTED
                     if self._live_stop_predecessors(session.local, boot) is not None:
                         return StopDecision.WAIT_FOR_REPORT
@@ -2502,6 +2505,9 @@ class ControlDecisions:
         # Read the prior outcome and the current desired hold together after acquiring the wire gate.
         def may_reuse() -> bool:
             require_origin()
+            boot = self.control.boot()
+            if boot is not None and self.journal.outcomes.recent_stop_acceptance(local, boot) is not None:
+                return True
             return (
                 self.control.ready
                 and self.control.desired() == 0
@@ -2538,7 +2544,19 @@ class ControlDecisions:
         if not attempts:
             return None
         local_dispatches = set(outcomes.session_stop_dispatches(local))
-        local_requests = tuple(key for origin, key in attempts if origin == "local" and key in local_dispatches)
+        local_requests = tuple(
+            key
+            for origin, key in attempts
+            if origin == "local"
+            and key in local_dispatches
+            and any(
+                wire.wire in windows
+                and wire.boot == boot
+                and wire.local == local
+                and wire.reply not in ("Accepted", "Rejected")
+                for wire in outcomes.owner_wires("request", key)
+            )
+        )
         owner_wires = set(outcomes.unanswered_owner_stop_wires(local, boot, represented_requests=local_requests))
         vendor_mutations = set(outcomes.vendor_stop_dispatches(local, boot=boot))
         predecessors = StopPredecessors(
@@ -2632,6 +2650,7 @@ class ControlDecisions:
         reuse: _StopReuse = _StopReuse.RECORDED,
         session_only: bool = False,
         reuse_session_history: bool = False,
+        reuse_recent_acceptance: bool = False,
     ) -> StopDecision:
         decision = self._stop_decision(
             local,
@@ -2639,6 +2658,7 @@ class ControlDecisions:
             reuse=reuse,
             session_only=session_only,
             reuse_session_history=reuse_session_history,
+            reuse_recent_acceptance=reuse_recent_acceptance,
         )
         if decision is StopDecision.SEND and self.control.boot() != boot:
             raise UnavailableError("Stop lost its original charger Boot or open session")
@@ -2671,9 +2691,27 @@ class ControlDecisions:
     def session_stop_decision(
         self, local: int, boot: str, evidence: StopZeroEvidence | None
     ) -> tuple[StopDecision, dict[str, Any]]:
+        return self.peer.decide(
+            lambda: self._session_stop_decision(local, boot, evidence), priority=CommandPriority.RESTRICT
+        )
+
+    # Select and bind a predecessor while the requested charger Boot still owns the session.
+    def _session_stop_decision(
+        self, local: int, boot: str, evidence: StopZeroEvidence | None
+    ) -> tuple[StopDecision, dict[str, Any]]:
+        if self.control.boot() != boot:
+            raise UnavailableError("Stop lost its original charger Boot or open session")
         outcomes = self.journal.outcomes
         reuse_history = evidence is not None and evidence.stop_no_draw_verified(local)
-        decision = self._stop_send_decision(local, boot, session_only=True, reuse_session_history=reuse_history)
+        draw_observed_at = evidence.stop_draw_observed_at(local) if evidence is not None else None
+        recent = outcomes.recent_stop_acceptance(local, boot, observed_draw_at=draw_observed_at)
+        decision = self._stop_send_decision(
+            local,
+            boot,
+            session_only=True,
+            reuse_session_history=reuse_history,
+            reuse_recent_acceptance=recent is not None,
+        )
         if decision is StopDecision.SEND:
             if evidence is not None and evidence.stop_zero_verified(local):
                 wires = outcomes.unanswered_owner_stop_wires(local, boot)
@@ -2684,7 +2722,7 @@ class ControlDecisions:
             return decision, {}
         binding: dict[str, Any] = {"joined": 1}
         if decision is StopDecision.ACCEPTED:
-            acceptance = outcomes.recent_stop_acceptance(local, boot) or outcomes.accepted_stop_attempt(local)
+            acceptance = recent or outcomes.accepted_stop_attempt(local)
             if acceptance is not None and acceptance.wire is not None:
                 binding["accepted_attempt"] = asdict(acceptance)
         else:

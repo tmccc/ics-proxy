@@ -40,6 +40,7 @@ async def test_managed_shutdown_stops_exact_session_when_zero_and_native_read_fa
         assert (await healthy(b.controller))["current_a"] > 0
         answer = bench.firmware.answer
 
+        # Reject the zero profile while permitting the protective Stop.
         def reject_zero(action, payload):
             if action == "SetChargingProfile" and bench.firmware.current > 0:
                 assert payload["csChargingProfiles"]["chargingSchedule"]["chargingSchedulePeriod"][0]["limit"] == 0

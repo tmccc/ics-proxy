@@ -97,11 +97,14 @@ async def test_regular_start_continues_until_explicit_pause(
         assert test.rig.bench.firmware.effective_limit() == 0 and len(starts(test.rig)) == 1
 
 
+# Intent: Keep an interrupted Start in the known-unsent state until the initial zero claim commits.
+# Why: A guard failure before any effect must not install an automatic Pause.
 async def test_before_initial_zero_commit_start_remains_unsent(tmp_path, tls, unused_tcp_port, monkeypatch):
     async with owner_rig(tmp_path, tls, unused_tcp_port, monkeypatch) as test:
         c, j = test.controller, test.session.journal
         before = j.get("control")
 
+        # Interrupt the Start before it commits a zero hold.
         def refuse_initial_zero(_lease):
             raise DeniedError("initial zero claim was superseded")
 
@@ -208,6 +211,8 @@ async def test_normal_start_reply_requires_exact_confirmation(tmp_path, tls, unu
 
 
 # Intent: a successful normal Start keeps time for the matching physical session to be verified.
+# Intent: Allow a late Accepted normal Start its bounded confirmation window.
+# Why: An accepted session needs time to report without extending an unsent Start admission.
 async def test_accepted_normal_start_can_confirm_past_admission_deadline(tmp_path, tls, unused_tcp_port, monkeypatch):
     async with owner_rig(tmp_path, tls, unused_tcp_port, monkeypatch, startup=3) as test:
         c = test.controller

@@ -243,6 +243,7 @@ class ManagementServer:
             raise UnavailableError("management journal read is temporarily unavailable") from None
         return {"id": identifier, "ok": True, "result": result}
 
+    # Return a correlated, sanitized failure and retain the connection after a request error.
     async def _answer(self, text: str | bytes, *, pause_only: bool, recent: deque[float]) -> str:
         context = RequestContext(recent)
         try:

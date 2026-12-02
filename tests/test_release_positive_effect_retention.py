@@ -23,6 +23,8 @@ pytestmark = pytest.mark.asyncio
 
 
 # Intent: an otherwise matching ordinary source that ages out after an accepted write can recover at verified zero.
+# Intent: Restore verified zero and retry when only the source age changes after a positive reply.
+# Why: Elapsed time alone must not latch a fault if the same owner can verify rollback.
 async def test_accepted_ordinary_release_retries_after_source_ages(tmp_path, tls, unused_tcp_port, monkeypatch):
     async with timer_bench(tmp_path, tls, unused_tcp_port) as b, AsyncExitStack() as replacements:
         await b.c.charging.close()
@@ -40,6 +42,7 @@ async def test_accepted_ordinary_release_retries_after_source_ages(tmp_path, tls
             recovery_control, "time", SimpleNamespace(time=time.time, monotonic=lambda: time.monotonic() + offset)
         )
 
+        # Age only the native evidence used to authorize the first positive SetChargingProfile.
         async def age_source_after_positive(action, payload):
             nonlocal offset
             limit = c.current.selected()

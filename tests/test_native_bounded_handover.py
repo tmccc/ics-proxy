@@ -127,12 +127,15 @@ async def test_native_audit_rejects_changed_configuration_json_type(tmp_path, tl
             await rig.prepared.observer.observe_handover()
 
 
+# Intent: Distinguish a moving native SESSION snapshot from a consistently invalid response.
+# Why: A transient transition needs another observation before declaring a contradiction.
 @pytest.mark.parametrize("transient", [True, False])
 async def test_empty_native_session_requires_proof_of_change(tmp_path, tls, unused_tcp_port, monkeypatch, transient):
     async with connected_bench(tmp_path, tls, unused_tcp_port) as rig:
         original = rig.peer.native
         reads = 0
 
+        # Make the first SESSION response incomplete and optionally restore it on the repeat read.
         def session_transition(key):
             nonlocal reads
             value = original(key)

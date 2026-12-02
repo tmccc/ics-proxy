@@ -7,6 +7,8 @@ import pytest
 from tools import mutation_check
 
 
+# Intent: Credit a collection failure only when it names the mutated module.
+# Why: An independent test environment failure gives no evidence that the mutation was caught.
 @pytest.mark.parametrize(
     "code,location,caught",
     [(2, "engine/target.py", True), (2, "engine/other.py", False), (3, "engine/target.py", False)],
@@ -26,6 +28,8 @@ def test_mutant_collection_failures_need_exact_changed_module(tmp_path, monkeypa
         mutation_check._tests_pass(["tests"])
 
 
+# Intent: Record a mutant’s import failure and restore the original source.
+# Why: A breaking mutation should not abort later mutation cases or leave its code behind.
 def test_import_failure_counts_as_caught_and_source_is_restored(tmp_path, monkeypatch):
     monkeypatch.setattr(mutation_check, "ROOT", tmp_path)
     source = tmp_path / "model.py"

@@ -47,6 +47,8 @@ async def test_prototype_local_control_without_cloud(tmp_path: Path) -> None:
 
 
 # Intent: saturated ordinary charger work cannot displace Boot or lose the next bounded refusal.
+# Intent: Keep charger Boot and bounded refusal delivery available at request capacity.
+# Why: Ordinary traffic must leave a route for charger registration and peer feedback.
 async def test_charger_capacity_keeps_boot_and_queued_refusals(tmp_path, monkeypatch):
     rig = Rig(tmp_path / "journal.db")
     gateway = rig.gateway
@@ -59,6 +61,7 @@ async def test_charger_capacity_keeps_boot_and_queued_refusals(tmp_path, monkeyp
     refusal_waiting, release_refusal = asyncio.Event(), asyncio.Event()
     boot_sent = asyncio.Event()
 
+    # Occupy normal and refusal slots independently so Boot can be checked under load.
     async def hold_replies(raw):
         frame = decode(raw)
         if frame[1].startswith("ordinary-"):
@@ -501,6 +504,8 @@ def test_prototype_invalid_frames(raw: str | bytes) -> None:
         decode(raw)
 
 
+# Intent: Keep a pending call intact through unreadable input and accept a correlated short CALLERROR.
+# Why: An unrelated message must neither drop the connection nor turn a refusal into an unknown outcome.
 @pytest.mark.parametrize("side", ["charger", "vendor"])
 async def test_unreadable_input_keeps_pending_call_and_accepts_negative_reply(tmp_path, side):
     rig = Rig(tmp_path / "journal.db")
@@ -511,6 +516,7 @@ async def test_unreadable_input_keeps_pending_call_and_accepts_negative_reply(tm
     pending = asyncio.Event()
     call_id = None
 
+    # Capture the real transaction command before exercising reply correlation.
     async def receive_call(raw):
         nonlocal call_id
         call_id = decode(raw)[1]
@@ -547,6 +553,8 @@ async def test_prototype_connection_epoch_allows_counter_reuse(tmp_path: Path) -
     await rig.close()
 
 
+# Intent: Replay an exact historical Start response even when the charger sends a new message ID.
+# Why: The message ID alone cannot distinguish a retransmitted report from a new session after a clock reset.
 async def test_identical_closed_start_report_keeps_original_receipt(tmp_path):
     rig = Rig(tmp_path / "journal.db")
     try:

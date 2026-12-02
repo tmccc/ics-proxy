@@ -60,7 +60,7 @@ class ChargeLease:
     deadline: float
     hard_deadline: float
     first_mutation: int
-    startup_budget: float
+    startup_budget: float = field(default=STARTUP_BUDGET, kw_only=True)
     mode: str = "app"
     normal: bool = False
     current_a: int = 6
@@ -212,7 +212,7 @@ class ManagedCharging:
             time.monotonic() + startup,
             time.monotonic() + startup + (0 if action == "start" else DURATION),
             j.db.execute("SELECT COALESCE(MAX(rowid),0) FROM mutations").fetchone()[0],
-            startup,
+            startup_budget=startup,
             mode=c.requests.intent().mode,
             normal=action == "start",
             current_a=c.current.selected(),
@@ -250,6 +250,7 @@ class ManagedCharging:
             initial = await c.settled_native()
             decisions.require_idle_start(self, lease, initial)
 
+            # Check the Start still owns an idle connector immediately before it binds the zero hold.
             def initial_zero_guard() -> None:
                 self.guard(lease, stopping=True)
                 if j.active() is not None:

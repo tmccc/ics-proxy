@@ -23,10 +23,12 @@ class TemporaryRefusalPeer(ObservationTLS):
     refused_action = ""
     remaining_errors = 0
 
+    # Simulate the vendor responses without contacting a real server.
     async def vendor_handler(self, connection):
         peer = self
 
         class Filter:
+            # Expose the fixture transport as the runtime reader.
             async def __aiter__(self):
                 async for raw in connection:
                     frame = decode(raw)
@@ -37,12 +39,14 @@ class TemporaryRefusalPeer(ObservationTLS):
                     else:
                         yield raw
 
+            # Feed outgoing frames through the vendor fixture and retain the reply.
             async def send(self, raw):
                 await connection.send(raw)
 
         await super().vendor_handler(Filter())
 
 
+# Advance the wall and elapsed clocks together to step over the retry windows.
 def clocks(monkeypatch):
     clock = {"wall": 1000.0, "elapsed": 50.0}
     monkeypatch.setattr(
@@ -51,6 +55,7 @@ def clocks(monkeypatch):
     return clock
 
 
+# Create the exact mapped session and queued report used to exercise replay.
 async def queue_report(peer, action):
     local = (await peer.call("start", "StartTransaction", START))[2]["transactionId"]
     await peer.flush()
@@ -66,6 +71,8 @@ async def queue_report(peer, action):
     return peer.j.next_delivery(), peer.j.vendor_id(local)
 
 
+# Intent: Retain report order, transaction mapping and retry counts across service replacement.
+# Why: A transient vendor error must neither reorder lifecycle reports nor reset the retry budget.
 @pytest.mark.parametrize("action", ["StopTransaction", "MeterValues"])
 @pytest.mark.parametrize("terminal", [False, True], ids=["recovered", "exhausted"])
 async def test_transient_retry_preserves_mapping_fifo_and_budget_across_replacement(
@@ -120,6 +127,8 @@ async def test_transient_retry_preserves_mapping_fifo_and_budget_across_replacem
             assert archive is None
 
 
+# Intent: Settle a correlated transient refusal locally if the first journal write fails.
+# Why: A journal interruption must not erase the actual reply or immediately retransmit the report.
 async def test_failed_retry_write_preserves_saved_error_for_local_settlement(tmp_path, tls, monkeypatch):
     clock = clocks(monkeypatch)
     async with TemporaryRefusalPeer(tmp_path / "retry.db", tls) as peer:
@@ -146,6 +155,8 @@ async def test_failed_retry_write_preserves_saved_error_for_local_settlement(tmp
         assert sum(frame[2] == original.action for frame in peer.cloud_calls) == 2
 
 
+# Intent: Bound the stored raw meter payloads independently of the rejection summaries.
+# Why: Recent rejected values should remain diagnosable without unbounded storage.
 async def test_rejected_meter_payloads_rotate_separately_from_rejection_digests(tmp_path, tls, monkeypatch):
     monkeypatch.setattr(store, "REJECTED_METER_CAPACITY", 1)
     async with ObservationTLS(tmp_path / "archive.db", tls) as peer:

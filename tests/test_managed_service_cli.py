@@ -737,6 +737,7 @@ async def test_managed_runner_signal_shutdown_retains_zero_and_records_stop(
             if failed_output == "stalled_tick":
                 original_tick = controller.tick
 
+                # Freeze poll progress while the service event loop is still running.
                 async def gated_tick() -> dict[str, Any]:
                     if stall_tick.is_set():
                         tick_entered.set()

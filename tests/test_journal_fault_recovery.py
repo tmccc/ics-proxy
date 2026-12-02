@@ -115,6 +115,8 @@ def test_owner_reply_diagnostics_survive_out_of_order_wire_storage(tmp_path):
         assert observed.reply_known and observed.state == "running"
 
 
+# Intent: Retain evidence of a definite owner Stop refusal when the reply buffer is pressured.
+# Why: A genuine rejection must not become inferred command success.
 @pytest.mark.parametrize("competing_reply", [None, "Rejected"])
 def test_owner_stop_rejection_with_bounded_reply_storage(tmp_path, competing_reply):
     path = tmp_path / "bounded-replies.db"

@@ -448,7 +448,10 @@ async def test_session_stop_shares_the_vendor_wire_in_either_order(
         else:
             assert c.session_stop.worker is None
         # A direct or joined acceptance is already known while the physical session still awaits closure.
-        live = refresh_for_read(c, view)
+        # Render a current poll after the vendor's independent Stop-only audit supersedes the earlier sample.
+        live = refresh_for_read(
+            c, dict(await c.tick(), running=True, certificate_remaining_seconds=86400, diagnostics={})
+        )
         assert live["charging_session_open"] is True
         (pending,) = [row for row in live["diagnostics"]["pending_commands"] if row["action"] == "stop_session"]
         assert (pending["state"], pending["confirmation"]) == ("running", "reply_received")
@@ -471,6 +474,36 @@ async def test_session_stop_shares_the_vendor_wire_in_either_order(
         assert c.requests.receipt(stop)["state"] == "completed"
         assert sum(frame[2] == "RemoteStopTransaction" for frame in bench.device_calls) == 1
         assert bench.firmware.effective_limit() == 6 and c.requests.intent().mode == "app"
+
+
+# Intent: Send a fresh local Stop after later exact native evidence of renewed draw.
+# Why: A same-Boot Accepted reply must not override newer evidence that charging continues.
+async def test_recent_session_stop_acceptance_cannot_cover_fresh_renewed_draw(
+    tmp_path, tls, unused_tcp_port, monkeypatch
+):
+    async with owner_rig(tmp_path, tls, unused_tcp_port, monkeypatch) as t:
+        c, j, bench = t.controller, t.session.journal, t.rig.bench
+        local = await positive_flow(t, "daily")
+        await healthy(c)
+        target, revision = c.session_stop.target(), c.requests.intent().revision
+        assert isinstance(target, str)
+        first, second = uuid.uuid4().hex, uuid.uuid4().hex
+        c.command(first, "stop_session", revision, target=target)
+        await asyncio.wait_for(c.session_stop.worker, 3)
+        assert j.outcomes.accepted_stop(local)
+
+        # Model a charger that accepted Stop but is still drawing under its unchanged station ceiling.
+        bench.firmware.requested_current = 32
+        assert (await c.tick())["power_w"] > 0
+        boot = t.session.gateway.boot_observation
+        assert boot is not None and j.outcomes.recent_stop_acceptance(local, boot) is not None
+        c.command(second, "stop_session", revision, target=target)
+        await asyncio.wait_for(c.session_stop.worker, 3)
+        assert [frame[3] for frame in bench.device_calls if frame[2] == "RemoteStopTransaction"] == [
+            {"transactionId": local},
+            {"transactionId": local},
+        ]
+        assert j.outcomes.owner(second).result["_session_stop"]["dispatched"] == 1
 
 
 # Intent: keep a late acceptance with the completed receipt in either order with independent closure.
@@ -806,6 +839,7 @@ async def test_new_stop_can_reach_a_session_still_drawing(
         earlier_boot = gateway.boot_observation
         real_answer = bench.firmware.answer
 
+        # Return a valid Stop acceptance while keeping the modeled physical draw.
         def acknowledge_without_stopping(action, payload):
             if action == "RemoteStopTransaction":
                 return {"status": "Accepted"}

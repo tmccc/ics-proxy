@@ -119,6 +119,8 @@ async def test_management_status_limit_leaves_pause_available(tmp_path, tls, unu
 
 
 # Intent: unexpected faults remain correlated, and a second priority connection can still admit Pause.
+# Intent: Keep correlated, sanitized management responses and an independent Pause channel.
+# Why: A broken read or occupied client slot must not sever command feedback or block Pause.
 async def test_management_reports_unexpected_faults_and_retains_concurrent_pause(
     tmp_path, tls, unused_tcp_port_factory, monkeypatch, caplog
 ):
@@ -132,9 +134,11 @@ async def test_management_reports_unexpected_faults_and_retains_concurrent_pause
         url = f"ws://127.0.0.1:{port}/management"
         original_read, original_command = api.read_only, controller.command
 
+        # Simulate an unexpected read error containing details that must stay private.
         def failed_read(*args, **kwargs):
             raise ValueError("private fixture read failure")
 
+        # Fail after command admission so the caller cannot assume it never executed.
         def failed_after_command(*args, **kwargs):
             original_command(*args, **kwargs)
             raise ValueError("private fixture write failure")

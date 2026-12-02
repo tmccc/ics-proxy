@@ -810,8 +810,16 @@ class NativeBoundedHandover:
             return None
         return None if any((*sample.currents_a, *sample.powers_w, sample.physical.power_w)) else sample
 
+    # Accept only an exact, sufficiently recent native observation of stopped draw.
     def stop_no_draw_verified(self, local: int) -> bool:
         return self._stop_no_draw_sample(local) is not None
+
+    # Compare renewed draw only if the observation began after the earlier acceptance.
+    def stop_draw_observed_at(self, local: int) -> float | None:
+        sample = self._current_stop_sample(local)
+        if sample is not None and self.still_drawing(sample, self.last_resolved_read):
+            return sample.observed_monotonic
+        return None
 
     # A protective hold additionally needs independent proof that its native offer is still zero.
     def stop_zero_verified(self, local: int) -> bool:

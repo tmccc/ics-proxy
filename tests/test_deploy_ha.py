@@ -26,6 +26,8 @@ deploy = load_tool("deploy_ha")
 
 
 # Intent: an unchecked archive excludes untracked code and marks local changes to files it actually ships.
+# Intent: Package tracked integration files even when deploy checks are skipped.
+# Why: Local scratch files must stay outside the Home Assistant package.
 def test_unchecked_archive_only_packages_tracked_component_files(tmp_path, monkeypatch) -> None:
     integration = Path("custom_components/ics_proxy")
     repo = project(tmp_path / "repo", {str(integration / "__init__.py"): "VALUE = 1\n", ".gitignore": "*.pyc\nBUILD\n"})
@@ -168,6 +170,8 @@ def test_checked_deployment_packages_only_the_pinned_snapshot(tmp_path, monkeypa
 
 
 # Intent: declining an interactive install or omitting batch consent stops before deployment preparation.
+# Intent: Require explicit consent before starting a Home Assistant install.
+# Why: A direct install can change the running integration even without a restart.
 @pytest.mark.parametrize("restart", [False, True])
 def test_install_requires_confirmation_before_resolving_container(monkeypatch, restart) -> None:
     args = ["deploy_ha.py", "--container", "unit-home-assistant", *(["--restart"] if restart else [])]

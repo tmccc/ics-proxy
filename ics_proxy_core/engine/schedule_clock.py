@@ -21,10 +21,12 @@ CHARGER_CLOCK_HOLDOVER_SECONDS = 30 * 60
 class ChargerReplyClock:
     """Keep a short elapsed-time reference for the mandatory OCPP currentTime field."""
 
+    # Keep an in-memory anchor shared by clock replies and present-time coverage checks.
     def __init__(self) -> None:
         self._anchor: tuple[float, datetime] | None = None
         self.source = "unobserved"
 
+    # Use trusted wall time when available and bound the lifetime of an elapsed-time projection.
     def now(self) -> datetime:
         wall, elapsed = datetime.now(UTC), host_boottime()
         if host_clock_blocker() is None:

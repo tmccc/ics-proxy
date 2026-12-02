@@ -359,6 +359,8 @@ async def test_waiting_vendor_read_cannot_move_to_new_charger(tmp_path):
         await rig.close()
 
 
+# Intent: Refuse a vendor-triggered Boot while permitting the real charger to register.
+# Why: A vendor read must not retire the established charger Boot proof.
 async def test_vendor_cannot_trigger_charger_boot(tmp_path):
     from tests.prototype_rig import Rig
 

@@ -303,12 +303,15 @@ async def test_cutoff_uses_elapsed_time_after_scheduled_receipt_read(
             assert stops(bench) == [{"transactionId": local}]
 
 
+# Intent: Keep an armed exact overnight session through a bounded clock step at midnight.
+# Why: A subsecond rewind should not prematurely spend a night already covered by the charger timer.
 async def test_armed_owner_session_tolerates_small_midnight_rewind(tmp_path, tls, unused_tcp_port, monkeypatch):
     async with overnight(tmp_path, tls, unused_tcp_port, monkeypatch, charger_cutoff=True) as (rig, clock):
         async with connection(rig, "armed-midnight-rewind") as test:
             c, j, bench = test.controller, test.session.journal, rig.bench
             answer = bench.firmware.answer
 
+            # Acknowledge the timer using the exact command sent by the proxy.
             def accept_cutoff(action, payload):
                 if action == "DataTransfer" and payload.get("messageId") == "delayStop":
                     assert bench.firmware.effective_limit() == 0

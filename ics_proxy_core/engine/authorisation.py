@@ -24,6 +24,7 @@ class VendorAuthorisation:
         self.journal.put("vendor_start_grant", {**grant, "expires": expires})
         self._deadline = token, expires, deadline
 
+    # Use the elapsed deadline for the matching live grant and the saved expiry after restart.
     def _unexpired(self, grant: dict[str, Any]) -> bool:
         expires = grant.get("expires")
         if not isinstance(expires, (int, float)) or isinstance(expires, bool):
@@ -33,6 +34,7 @@ class VendorAuthorisation:
             return time.monotonic() < elapsed[2]
         return expires > time.time()
 
+    # Keep a grant bound to its unresolved request until the charger refuses it or reports a session.
     def _pending(self, grant: dict[str, Any]) -> bool:
         return (
             bool(grant)

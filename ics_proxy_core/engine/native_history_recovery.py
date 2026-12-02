@@ -311,6 +311,7 @@ def acknowledge_start_attempts(
     return _reconcile(journal, book, spec, native, attempts=True, confirmed_attempt=confirmed_attempt)
 
 
+# Identify the exact unmatched Start that an operator may inspect before acknowledging it.
 def inspect_start_attempts(
     journal: Journal, book: ResourceBook, spec: NativeBoundedSpec, native: HandoverEvidence
 ) -> dict[str, Any]:

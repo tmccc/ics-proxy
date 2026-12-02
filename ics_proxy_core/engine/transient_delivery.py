@@ -15,6 +15,7 @@ ATTEMPTS = 3
 RETRY_INTERVAL = 5.0
 
 
+# Fingerprint the exact transaction evidence eligible for automatic retransmission.
 def _identity(journal: Journal, item: Delivery) -> str | None:
     if item.action == "StopTransaction":
         # An independently approved retry still obeys its original exact rejection and review rules.
@@ -35,6 +36,7 @@ def _identity(journal: Journal, item: Delivery) -> str | None:
     return None
 
 
+# Validate the persisted retry record against the exact current queue item.
 def _retry_record(journal: Journal, item: Delivery, identity: str | None = None) -> tuple[int, float]:
     record = journal.db.execute(
         "SELECT identity,errors,next_epoch,reply_digest FROM transient_delivery_retries WHERE token=?", (item.token,)
@@ -58,6 +60,7 @@ def _retry_record(journal: Journal, item: Delivery, identity: str | None = None)
     return errors, next_epoch
 
 
+# Reserve retries for correlated transient errors on supported transaction reports.
 def can_retry_call_error(journal: Journal, item: Delivery, answer: Frame) -> bool:
     if answer[:3] != [4, item.token, "InternalError"]:
         return False
@@ -65,6 +68,7 @@ def can_retry_call_error(journal: Journal, item: Delivery, answer: Frame) -> boo
     return identity is not None and _retry_record(journal, item, identity)[0] < ATTEMPTS - 1
 
 
+# Persist the wait and return the same report to the queue in one journal transaction.
 def defer_after_call_error(
     journal: Journal, item: Delivery, answer: Frame, waits: dict[str, tuple[float, float]]
 ) -> bool:
@@ -91,6 +95,7 @@ def defer_after_call_error(
     return True
 
 
+# Use an elapsed wait in the running process and bound its reconstruction after restart.
 def retry_deferred(journal: Journal, item: Delivery, waits: dict[str, tuple[float, float]]) -> bool:
     if item.action not in ("StopTransaction", "MeterValues"):
         return False

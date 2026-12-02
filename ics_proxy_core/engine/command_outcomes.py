@@ -796,15 +796,24 @@ class CommandOutcomes:
 
     # Give the charger a short time to report the effect of a real acceptance on the same Boot.
     def _note_recent_stop(self, local: int, boot: str, attempt: StopAttempt) -> None:
-        self._recent_stop = local, boot, monotonic() + STOP_ACCEPTANCE_GRACE_SECONDS, attempt
+        self._recent_stop = local, boot, monotonic(), attempt
 
+    # Retain a correlated vendor acceptance for the exact local session and Boot.
     def note_forwarded_stop(self, reply: ForwardedReply, local: int, boot: str) -> None:
         if reply.action == "RemoteStopTransaction" and reply.status == "Accepted":
             self._note_recent_stop(local, boot, StopAttempt("vendor", reply.mutation, reply.wire))
 
-    def recent_stop_acceptance(self, local: int, boot: str) -> StopAttempt | None:
+    # Reuse the ephemeral acceptance only for its original session and while no newer draw disproves it.
+    def recent_stop_acceptance(
+        self, local: int, boot: str, *, observed_draw_at: float | None = None
+    ) -> StopAttempt | None:
         latest = self._recent_stop
-        if latest is not None and (local, boot) == latest[:2] and monotonic() < latest[2]:
+        if (
+            latest is not None
+            and (local, boot) == latest[:2]
+            and monotonic() - latest[2] < STOP_ACCEPTANCE_GRACE_SECONDS
+            and (observed_draw_at is None or latest[2] >= observed_draw_at)
+        ):
             return latest[3]
         return None
 

@@ -450,6 +450,7 @@ class Gateway:
         self._refusals[side] = task
         task.add_done_callback(self._finished)
 
+    # Drain the bounded refusal queue without sending stale replies on a replacement connection.
     async def _send_refusals(self, side: str) -> None:
         pending = self._queued_refusals[side]
         while pending:

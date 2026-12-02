@@ -54,6 +54,8 @@ def test_allocation_persists_without_reseeding(tmp_path: Path) -> None:
         journal.close()
 
 
+# Intent: Accept the durable commissioning allocation after a backward host-clock step.
+# Why: A previously verified allocation must not depend on current wall time on every Start.
 def test_committed_allocation_survives_wall_clock_rewind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     journal = prepared_ledger(tmp_path / "state.db")
     try:

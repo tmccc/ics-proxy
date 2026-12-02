@@ -115,8 +115,9 @@ async def test_bound_owner_delivery_sequences(
             assert child.rig.bench.firmware.effective_limit() == 0
             state = (await child.request("status"))["result"]
             assert state["desired_control"] == "paused"
-            refused = await child.request("app_control", revision=state["control_revision"])
-            assert refused == {"ok": False, "error": "not_ready"}
+            return_id = uuid.uuid4().hex
+            refused = await child.request("app_control", id=return_id, revision=state["control_revision"])
+            assert refused == {"id": return_id, "ok": False, "error": "not_ready"}
             events.append("local-settled")
             await child.close()
             if case.cloud == "silent":
