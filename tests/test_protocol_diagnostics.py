@@ -163,9 +163,17 @@ async def test_cloud_close_diagnostics_and_unchanged_history_replay(
                 await accept_cap(charger, decode(await charger.recv()), bench.firmware)
                 await stop
                 assert bench.firmware.current == 0
-                # A fault on the other leg cannot erase the previously captured vendor close cause.
+                # One unreadable frame does not interrupt charger traffic or create a transport fault.
                 await charger.send(SECRET.encode())
+                await charger.send(build_call("after-binary", "Heartbeat", {}))
+                heartbeat = decode(await charger.recv())
+                assert heartbeat[:2] == [3, "after-binary"]
+                clock_reply(heartbeat[2]["currentTime"])
+                assert runtime.status.charger_connected and not runtime.status.charger_fault.count
+                # A real transport fault on the other leg preserves the previously captured vendor close cause.
+                await charger.close(code=1011, reason=SECRET)
                 await until(lambda: runtime.status.charger_fault.count > 0 and not runtime.status.charger_connected)
+                assert runtime.status.charger_fault.received_close_code == 1011
                 assert runtime.status.vendor_fault.snapshot() == diagnostic
                 public = json.dumps(
                     {"vendor": diagnostic, "charger": runtime.status.charger_fault.snapshot(), "rpc": rpc}
