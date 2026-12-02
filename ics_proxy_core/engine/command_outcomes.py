@@ -8,6 +8,7 @@ import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, field, replace
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..frames import Frame
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
     from .store import Journal
 
 TRANSACTION_COMMANDS = frozenset({"RemoteStartTransaction", "RemoteStopTransaction"})
+STOP_ACCEPTANCE_GRACE_SECONDS = 5
 VENDOR_RESULTS = ("Accepted", "Rejected", "NotSupported", "Unknown", "reply")
 type TransactionReplyStatus = Literal["Accepted", "Rejected"]
 _LOGGER = logging.getLogger(__name__)
@@ -354,6 +356,7 @@ class CommandOutcomes:
         self._owner_sessions: dict[str, int] = {}
         self._read_binding_pending = False
         self._shutdown_ticket: str | None = None
+        self._recent_stop: tuple[int, str, float, StopAttempt] | None = None
         self._reported_bad_checkpoints: set[bytes] = set()
         self.delivery_reply: DeliveryReply | None = None
 
@@ -491,6 +494,8 @@ class CommandOutcomes:
     def record_owner_wire(self, wire: OwnerWire) -> None:
         if wire.action == "RemoteStopTransaction" and wire.ticket == self._shutdown_ticket and wire.reply is None:
             self._mark_shutdown_stop(wire)
+        if wire.action == "RemoteStopTransaction" and wire.reply == "Accepted" and wire.local and wire.boot:
+            self._note_recent_stop(wire.local, wire.boot, StopAttempt("local", wire.request or wire.ticket, wire.wire))
         self._owner_writes[wire.wire] = wire
         if len(self._owner_writes) > self.journal.capacity:
             self._owner_writes.pop(next(iter(self._owner_writes)))
@@ -749,6 +754,20 @@ class CommandOutcomes:
     def accepted_stop(self, local: int | None, *, ticket: str | None = None) -> bool:
         return self.accepted_stop_attempt(local, ticket=ticket) is not None
 
+    # Give the charger a short time to report the effect of a real acceptance on the same Boot.
+    def _note_recent_stop(self, local: int, boot: str, attempt: StopAttempt) -> None:
+        self._recent_stop = local, boot, monotonic() + STOP_ACCEPTANCE_GRACE_SECONDS, attempt
+
+    def note_forwarded_stop(self, reply: ForwardedReply, local: int, boot: str) -> None:
+        if reply.action == "RemoteStopTransaction" and reply.status == "Accepted":
+            self._note_recent_stop(local, boot, StopAttempt("vendor", reply.mutation, reply.wire))
+
+    def recent_stop_acceptance(self, local: int, boot: str) -> StopAttempt | None:
+        latest = self._recent_stop
+        if latest is not None and (local, boot) == latest[:2] and monotonic() < latest[2]:
+            return latest[3]
+        return None
+
     # Keep the actual predecessor when a session-only request joins an already accepted Stop.
     def accepted_stop_attempt(self, local: int | None, *, ticket: str | None = None) -> StopAttempt | None:
         if local is None:
@@ -825,19 +844,25 @@ class CommandOutcomes:
                 yield attempt, status
 
     # Bind live reply windows to the exact local or vendor request and allocated session.
-    def open_stop_replies(self, windows: tuple[str, ...]) -> tuple[tuple[str, str, int], ...]:
+    def open_stop_replies(
+        self, windows: tuple[str, ...], *, boot: str | None = None
+    ) -> tuple[tuple[str, str, int], ...]:
         wires = encoded(windows)
         owner_wires = {
             (wire.wire, wire.request, wire.local)
             for wire in self._owner_writes.values()
-            if wire.wire in windows and wire.action == "RemoteStopTransaction" and wire.local is not None
+            if wire.wire in windows
+            and wire.action == "RemoteStopTransaction"
+            and wire.local is not None
+            and (boot is None or wire.boot == boot)
         }
         owner_wires.update(
             (row["wire"], row["request"], row["local"])
             for row in self.journal.db.execute(
                 "SELECT wire,request,local FROM owner_command_wires WHERE action='RemoteStopTransaction' "
-                "AND local IS NOT NULL AND wire IN (SELECT value FROM json_each(?))",
-                (wires,),
+                "AND local IS NOT NULL AND wire IN (SELECT value FROM json_each(?))"
+                " AND (? IS NULL OR boot=?)",
+                (wires, boot, boot),
             )
         )
         attempts = {("owner_wire", wire, local) for wire, _, local in owner_wires}
@@ -847,8 +872,8 @@ class CommandOutcomes:
             for row in self.journal.db.execute(
                 "SELECT mutation,local FROM vendor_command_scope JOIN mutations ON mutation=token "
                 "WHERE origin='vendor' AND action='RemoteStopTransaction' AND local IS NOT NULL "
-                "AND wire_request IN (SELECT value FROM json_each(?))",
-                (wires,),
+                "AND wire_request IN (SELECT value FROM json_each(?)) AND (? IS NULL OR charger_boot=?)",
+                (wires, boot, boot),
             )
         )
         return tuple(sorted(attempts))

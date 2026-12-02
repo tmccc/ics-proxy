@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Let a fresh session Stop reach a charger that is still drawing after an earlier Stop lost its reply or had no effect.
+- Send an exact-session protective Stop when shutdown cannot set zero current and the charger status read is unavailable.
+
 ## 0.3.0-rc8
 
 - Keep manual and overnight owner Starts available with an exact queued Stop while iCS has yet to answer Boot.

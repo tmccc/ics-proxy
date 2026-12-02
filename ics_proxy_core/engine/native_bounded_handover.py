@@ -792,8 +792,8 @@ class NativeBoundedHandover:
             if self.gateway.journal.db.in_transaction:
                 raise
 
-    # Check the latest evidence again at the actual decision, including draw that resumed during validation.
-    def stop_zero_verified(self, local: int) -> bool:
+    # A current no-draw sample can settle an explicit Stop's choice without establishing a maintained hold.
+    def _stop_no_draw_sample(self, local: int) -> HandoverEvidence | None:
         sample = self._current_stop_sample(local)
         j = self.gateway.journal
         if (
@@ -803,14 +803,22 @@ class NativeBoundedHandover:
             or j.active() != local
             or not sample.is_fresh(5)
         ):
-            return False
+            return None
         try:
             sample.physical.require_fresh(j.identity, 5)
         except StaleEvidenceError:
-            return False
+            return None
+        return None if any((*sample.currents_a, *sample.powers_w, sample.physical.power_w)) else sample
+
+    def stop_no_draw_verified(self, local: int) -> bool:
+        return self._stop_no_draw_sample(local) is not None
+
+    # A protective hold additionally needs independent proof that its native offer is still zero.
+    def stop_zero_verified(self, local: int) -> bool:
+        sample = self._stop_no_draw_sample(local)
         return (
-            sample.output_limit_a == 0
-            and not any((*sample.currents_a, *sample.powers_w, sample.physical.power_w))
+            sample is not None
+            and sample.output_limit_a == 0
             and self.station_zero_refusal(list(sample.physical.resources)) is None
         )
 

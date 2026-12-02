@@ -31,6 +31,7 @@ from tests.runtime_rig import until
 from tests.test_managed_local_schedule import connection, status
 from tests.test_managed_offline_owner import OWNER_TAG
 from tests.test_managed_vendor_catchup import CatchupBench
+from tests.test_rpc_validation_deadlines import NativeAuditPeer
 from tests.tls_support import tls as tls
 
 
@@ -96,9 +97,9 @@ async def test_regular_start_continues_until_explicit_pause(
 
 # Intent: an expired Start applies zero before waiting on native readings, and still Stops if zero is refused.
 # Why: neither a slow reading nor a failed limit can leave the exact known session without protection.
-@pytest.mark.parametrize("scenario", ["zero-before-read", "zero-refused", "native-closed"])
+@pytest.mark.parametrize("scenario", ["zero-before-read", "zero-refused", "native-closed", "native-unavailable"])
 async def test_expired_start_protects_its_exact_session(tmp_path, tls, unused_tcp_port, monkeypatch, scenario):
-    async with owner_rig(tmp_path, tls, unused_tcp_port, monkeypatch) as test:
+    async with owner_rig(tmp_path, tls, unused_tcp_port, monkeypatch, native_peer=NativeAuditPeer) as test:
         c, j, bench = test.controller, test.session.journal, test.rig.bench
         request = uuid.uuid4().hex
         c.command(request, "start", c.requests.intent().revision)
@@ -128,6 +129,8 @@ async def test_expired_start_protects_its_exact_session(tmp_path, tls, unused_tc
                     bench.firmware.active = None
                     bench.cp, bench.connection = "B", "Plug"
                     test.rig.peer.permission_enabled = False
+                if scenario == "native-unavailable" and read_count == 2:
+                    test.rig.peer.arm = "503"
                 if not refuse_zero:
                     reading.set()
                     await resume.wait()
@@ -151,6 +154,7 @@ async def test_expired_start_protects_its_exact_session(tmp_path, tls, unused_tc
                 assert read_count >= 2 and not stops
             else:
                 assert stops == [{"transactionId": local}] and bench.firmware.current == 0
+            assert test.rig.peer.selected_count == int(scenario == "native-unavailable")
         if scenario == "native-closed":
             await natural_stop(test, local)
             assert (await healthy(c))["local_hold_verified"]

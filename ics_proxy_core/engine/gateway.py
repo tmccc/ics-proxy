@@ -1043,6 +1043,10 @@ class Gateway:
             if received_action in TRANSACTION_COMMANDS and answer[0] == 3:
                 forwarded_reply = self.journal.outcomes.capture(mutation, received_action, wire, answer)
                 if forwarded_reply is not None:
+                    if local_transaction is not None and connection is not None:
+                        self.journal.outcomes.note_forwarded_stop(
+                            forwarded_reply, local_transaction, connection[0].boot
+                        )
                     self.journal.outcomes.publish(forwarded_reply)
                 return
             if received_action in PROFILE_COMMANDS and answer[0] == 3:

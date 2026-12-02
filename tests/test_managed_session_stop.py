@@ -16,7 +16,7 @@ import pytest
 from websockets.asyncio.client import connect
 
 from ics_proxy_core import commands
-from ics_proxy_core.engine import managed_session_stop, rpc
+from ics_proxy_core.engine import command_outcomes, managed_session_stop, rpc
 from ics_proxy_core.engine.command_outcomes import ForwardedReply, OwnerWire
 from ics_proxy_core.engine.gateway import Gateway, decode
 from ics_proxy_core.engine.local_schedule_cutoff import scheduled_cutoff_target
@@ -785,6 +785,67 @@ async def test_session_stop_reuses_a_wire_with_a_lost_reply(tmp_path, tls, unuse
         else:
             await healthy(c)
         assert c.requests.receipt(stop)["state"] == "completed"
+
+
+# Intent: renewed Stop authority can reach an open session still drawing after an old Stop.
+# Why: an older Boot or an expired reply window must not turn the old receipt into permanent Stop authority.
+@pytest.mark.parametrize("first", ["lost", "accepted"])
+@pytest.mark.parametrize("retry", ["local", "vendor"])
+@pytest.mark.parametrize("new_boot", [False, True], ids=["same-boot", "new-boot"])
+async def test_new_stop_can_reach_a_session_still_drawing(
+    tmp_path, tls, unused_tcp_port, monkeypatch, first, retry, new_boot
+):
+    async with owner_rig(tmp_path, tls, unused_tcp_port, monkeypatch) as t:
+        c, j, bench = t.controller, t.session.journal, t.rig.bench
+        gateway = t.session.gateway
+        local = await positive_flow(t, "daily")
+        assert (await healthy(c))["current_a"] > 0
+        vendor = j.vendor_id(local)
+        assert vendor is not None
+        earlier_boot = gateway.boot_observation
+        real_answer = bench.firmware.answer
+
+        def acknowledge_without_stopping(action, payload):
+            if action == "RemoteStopTransaction":
+                return {"status": "Accepted"}
+            return real_answer(action, payload)
+
+        receipt = uuid.uuid4().hex
+        with monkeypatch.context() as patch:
+            patch.setattr(bench.firmware, "answer", acknowledge_without_stopping)
+            if first == "lost":
+                _, held, entered = delay_reply(patch, t.rig, t.charger, "RemoteStopTransaction")
+                patch.setattr(gateway.charger, "timeout", 0.25)
+                patch.setattr(rpc, "LATE_REPLY_SECONDS", 0.3)
+            c.command(receipt, "stop_session", c.requests.intent().revision, target=c.session_stop.target())
+            assert c.session_stop.worker is not None
+            await c.session_stop.worker
+            if first == "lost":
+                assert entered.is_set()
+                await until(lambda: decode(held[0])[1] not in gateway.charger.reply_windows())
+            assert j.outcomes.accepted_stop(local) is (first == "accepted")
+        assert bench.firmware.current > 0 and j.outcomes.session_stop_dispatched(local)
+
+        if new_boot:
+            assert (await bench.call(t.charger, "stop-retry-boot", "BootNotification", BOOT))[0] == 3
+            assert gateway.boot_observation != earlier_boot
+        elif first == "accepted":
+            monkeypatch.setattr(command_outcomes, "monotonic", lambda: time.monotonic() + 6)
+        assert (await healthy(c))["current_a"] > 0
+        if retry == "local":
+            request = uuid.uuid4().hex
+            c.command(request, "stop_session", c.requests.intent().revision, target=c.session_stop.target())
+            assert c.session_stop.worker is not None
+            await c.session_stop.worker
+            assert j.outcomes.owner(request).result["_session_stop"]["dispatched"] == 1
+        else:
+            result = await bench.cloud_call("new-session-stop", "RemoteStopTransaction", {"transactionId": vendor})
+            assert result == [3, "new-session-stop", {"status": "Accepted"}]
+        assert bench.firmware.current == 0
+        assert [f[3] for f in bench.device_calls if f[2] == "RemoteStopTransaction"] == [{"transactionId": local}] * 2
+        await natural_stop(t, local)
+        await healthy(c)
+        assert c.requests.receipt(receipt)["state"] == "completed"
 
 
 # Intent: record the Accepted predecessor used by a joined local Stop as its own incident evidence.

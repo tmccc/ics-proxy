@@ -67,6 +67,9 @@ flowchart LR
    [Command evidence](../ics_proxy_core/engine/command_outcomes.py) · [Stop settlement](../ics_proxy_core/engine/stop_settlement.py)
 
 Session Stop leaves app or schedule mode in place. Pause claims a zero hold and can also stop the exact session.
+While draw is present or unverified, a new session Stop can join an unanswered request while its reply window
+is open, or reuse a recent acceptance while the charger reports the effect. Both require the current Boot.
+A fresh independent no-draw observation allows reuse of a recorded Stop.
 With current independent zero evidence, Pause, scheduled cutoff, managed shutdown, the vendor app, and Home
 Assistant session Stop can wait for an unanswered Stop on the same charger connection. A confirmed forwarded
 reply is available to these decisions from its original wire record, memory, or an exact journal checkpoint.

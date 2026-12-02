@@ -152,6 +152,8 @@ class StopZeroEvidence(Protocol):
     # Report whether the latest evidence still covers the exact open session at zero.
     def stop_zero_verified(self, local: int) -> bool: ...
 
+    def stop_no_draw_verified(self, local: int) -> bool: ...
+
 
 class StopDecision(Enum):
     """A Stop can send, use an acknowledgement, wait, or find the target no longer active."""
@@ -2305,6 +2307,13 @@ class ControlDecisions:
             and not c.stopping
         )
 
+    # Recovery can wrap an unavailable native response. A superseded audit or stale sample is separate evidence.
+    @staticmethod
+    def _stop_read_unavailable(error: Exception) -> bool:
+        return isinstance(error, (NativeTransportUnavailableError, TimeoutError)) or (
+            type(error) is UnavailableError and isinstance(error.__cause__, NativeTransportUnavailableError)
+        )
+
     # Stop only the expired owner's verified session, including if the zero write fails first.
     async def stop_expired_start(
         self,
@@ -2335,11 +2344,16 @@ class ControlDecisions:
         def station_flowing() -> bool:
             return c.native.still_drawing(scope.native, scope.sequence)
 
-        # If the zero call failed, refresh the exact active session before permitting a protective Stop.
+        # Prefer a fresh target after a failed zero. The exact Start remains stoppable during a transport outage.
         async def prove_stop(local: int, ceiling_failed: bool, _awaiting_report: bool) -> StopProof:
             if not ceiling_failed:
                 return StopProof(guard, station_flowing)
-            fresh = await read_session(local)
+            try:
+                fresh = await read_session(local)
+            except (NativeTransportUnavailableError, UnavailableError, TimeoutError) as error:
+                if not self._stop_read_unavailable(error):
+                    raise
+                return StopProof(guard)
             fresh_sequence = c.native.last_resolved_read
 
             # The wire guard may run after a later read, closure or Boot has retired this protection.
@@ -2384,12 +2398,22 @@ class ControlDecisions:
         station_flowing: Callable[[], bool] | None = None,
         reuse: _StopReuse = _StopReuse.RECORDED,
         session_only: bool = False,
+        reuse_session_history: bool = False,
     ) -> StopDecision:
         # Read the exact report and reply in the same queued decision as the latest draw evidence.
         def decide() -> StopDecision:
             session = self.journal.outcomes.session(local)
             if session is None or session.closed or self.journal.active() != session.local:
                 return StopDecision.CLOSED
+            if session_only and not reuse_session_history:
+                # While the connector may draw, an old reply only describes the old request.
+                boot = self.control.boot()
+                if boot is not None:
+                    if self.journal.outcomes.recent_stop_acceptance(session.local, boot) is not None:
+                        return StopDecision.ACCEPTED
+                    if self._live_stop_predecessors(session.local, boot) is not None:
+                        return StopDecision.WAIT_FOR_REPORT
+                return StopDecision.SEND
             # Without a new protective hold, keep any possibly sent ordinary Stop with its original session.
             if session_only and (
                 self.journal.outcomes.session_stop_dispatched(session.local)
@@ -2492,13 +2516,42 @@ class ControlDecisions:
     def vendor_stop_predecessors(self, local: int, boot: str) -> StopPredecessors | None:
         outcomes = self.journal.outcomes
         decision = self._stop_send_decision(
-            local, boot, reuse=_StopReuse.INCLUDE_CURRENT_BOOT_UNANSWERED, session_only=True
+            local, boot, reuse=_StopReuse.INCLUDE_CURRENT_BOOT_UNANSWERED, session_only=True, reuse_session_history=True
         )
         if decision is StopDecision.ACCEPTED:
             return StopPredecessors(local, accepted=outcomes.accepted_stop_attempt(local))
         if decision is StopDecision.WAIT_FOR_REPORT:
             return self._waiting_stop_predecessors(local, boot)
         return None
+
+    # Without current zero, deduplicate only exact Stop requests that can still answer on this Boot.
+    def _live_stop_predecessors(self, local: int, boot: str) -> StopPredecessors | None:
+        windows = self.peer.reply_windows()
+        if not windows:
+            return None
+        outcomes = self.journal.outcomes
+        attempts = [
+            (origin, identifier)
+            for origin, identifier, session in outcomes.open_stop_replies(windows, boot=boot)
+            if session == local
+        ]
+        if not attempts:
+            return None
+        local_dispatches = set(outcomes.session_stop_dispatches(local))
+        local_requests = tuple(key for origin, key in attempts if origin == "local" and key in local_dispatches)
+        owner_wires = set(outcomes.unanswered_owner_stop_wires(local, boot, represented_requests=local_requests))
+        vendor_mutations = set(outcomes.vendor_stop_dispatches(local, boot=boot))
+        predecessors = StopPredecessors(
+            local=local,
+            local_requests=local_requests,
+            owner_wires=tuple(key for origin, key in attempts if origin == "owner_wire" and key in owner_wires),
+            vendor_mutations=tuple(key for origin, key in attempts if origin == "vendor" and key in vendor_mutations),
+        )
+        return (
+            predecessors
+            if predecessors.local_requests or predecessors.owner_wires or predecessors.vendor_mutations
+            else None
+        )
 
     # An ordinary Stop can coexist with a protective one. Keep the exact outcomes of both paths.
     def _waiting_stop_predecessors(self, local: int, boot: str) -> StopPredecessors:
@@ -2556,7 +2609,11 @@ class ControlDecisions:
     # The gateway renders this decision with its own request ID and keeps any unsent mutation separate.
     def require_vendor_stop(self, local: int, boot: str, evidence: StopZeroEvidence) -> None:
         decision = self._stop_send_decision(
-            local, boot, reuse=self._vendor_stop_reuse(local, evidence), session_only=True
+            local,
+            boot,
+            reuse=self._vendor_stop_reuse(local, evidence),
+            session_only=True,
+            reuse_session_history=evidence.stop_no_draw_verified(local),
         )
         if decision is StopDecision.ACCEPTED:
             raise VendorStopAlreadyAnsweredError("Accepted")
@@ -2574,8 +2631,15 @@ class ControlDecisions:
         protective: bool = False,
         reuse: _StopReuse = _StopReuse.RECORDED,
         session_only: bool = False,
+        reuse_session_history: bool = False,
     ) -> StopDecision:
-        decision = self._stop_decision(local, protective=protective, reuse=reuse, session_only=session_only)
+        decision = self._stop_decision(
+            local,
+            protective=protective,
+            reuse=reuse,
+            session_only=session_only,
+            reuse_session_history=reuse_session_history,
+        )
         if decision is StopDecision.SEND and self.control.boot() != boot:
             raise UnavailableError("Stop lost its original charger Boot or open session")
         return decision
@@ -2608,7 +2672,8 @@ class ControlDecisions:
         self, local: int, boot: str, evidence: StopZeroEvidence | None
     ) -> tuple[StopDecision, dict[str, Any]]:
         outcomes = self.journal.outcomes
-        decision = self._stop_send_decision(local, boot, session_only=True)
+        reuse_history = evidence is not None and evidence.stop_no_draw_verified(local)
+        decision = self._stop_send_decision(local, boot, session_only=True, reuse_session_history=reuse_history)
         if decision is StopDecision.SEND:
             if evidence is not None and evidence.stop_zero_verified(local):
                 wires = outcomes.unanswered_owner_stop_wires(local, boot)
@@ -2619,11 +2684,16 @@ class ControlDecisions:
             return decision, {}
         binding: dict[str, Any] = {"joined": 1}
         if decision is StopDecision.ACCEPTED:
-            acceptance = outcomes.accepted_stop_attempt(local)
+            acceptance = outcomes.recent_stop_acceptance(local, boot) or outcomes.accepted_stop_attempt(local)
             if acceptance is not None and acceptance.wire is not None:
                 binding["accepted_attempt"] = asdict(acceptance)
         else:
-            earlier = self._waiting_stop_predecessors(local, boot)
+            earlier = (
+                self._waiting_stop_predecessors(local, boot)
+                if reuse_history
+                else self._live_stop_predecessors(local, boot)
+            )
+            assert earlier is not None
             binding["local_attempts"] = earlier.local_requests
             binding["vendor_attempts"] = earlier.vendor_mutations
             if earlier.owner_wires:
@@ -3092,10 +3162,11 @@ class ControlDecisions:
                 StaleEvidenceError,
                 UnavailableError,
                 TimeoutError,
-            ):
-                if not ceiling_failed:
-                    return StopProof(require_scope)
-                raise
+            ) as error:
+                if ceiling_failed and not self._stop_read_unavailable(error):
+                    raise
+                # Native transport failure cannot prevent stopping the exact session on this Boot.
+                return StopProof(require_scope)
             sequence = native.last_resolved_read
 
             # A later reading can supersede this draw evidence before dispatch.

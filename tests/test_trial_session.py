@@ -29,6 +29,44 @@ from tests.test_rpc_validation_deadlines import NativeAuditPeer
 from tests.tls_support import tls as tls
 
 
+# Intent: shutdown still sends an exact protective Stop when the physical zero write and native read fail.
+# Why: the live OCPP connection remains able to stop the known session without assuming the hold verified.
+async def test_managed_shutdown_stops_exact_session_when_zero_and_native_read_fail(
+    tmp_path, tls, unused_tcp_port, monkeypatch
+):
+    async with ready(tmp_path, tls, unused_tcp_port, monkeypatch, native_peer=NativeAuditPeer) as b:
+        j, bench, native = b.session.journal, b.rig.bench, b.rig.peer
+        local = await positive_flow(b, "daily", call_id=uuid.uuid4().hex)
+        assert (await healthy(b.controller))["current_a"] > 0
+        answer = bench.firmware.answer
+
+        def reject_zero(action, payload):
+            if action == "SetChargingProfile" and bench.firmware.current > 0:
+                assert payload["csChargingProfiles"]["chargingSchedule"]["chargingSchedulePeriod"][0]["limit"] == 0
+                native.arm = "503"
+                return {"status": "Rejected"}
+            return answer(action, payload)
+
+        monkeypatch.setattr(bench.firmware, "answer", reject_zero)
+        mark = len(bench.device_calls)
+        b.controller.request_stop()
+        shutdown = asyncio.create_task(b.session.close())
+        try:
+            await asyncio.wait_for(bench.remote_stop.wait(), 3)
+            assert native.selected_count == 1 and native.selected_request["action"] == "getConfig"
+            assert not shutdown.done() and j.active() == local and bench.firmware.current == 0
+            report = {"transactionId": local, "timestamp": START["timestamp"], "meterStop": 1100}
+            assert (await bench.call(b.charger, "outage-shutdown-stop", "StopTransaction", report))[0] == 3
+            b.rig.peer.permission_enabled = False
+            bench.cp, bench.connection = "B", "Plug"
+        finally:
+            await shutdown
+
+        commands = bench.device_calls[mark:]
+        assert [call[3] for call in commands if call[2] == "RemoteStopTransaction"] == [{"transactionId": local}]
+        assert b.session.final_status["shutdown_attempt_uncertain"] is True
+
+
 # Intent: keep receiving the charger's actual Stop report when shutdown cannot confirm its protective write.
 # Why: a failed write or a changed native session cannot establish that the ledger's transaction has ended.
 @pytest.mark.parametrize("failure", ["write_intent", "write_reply", "different_native_session"])
