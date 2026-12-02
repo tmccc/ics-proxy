@@ -159,7 +159,10 @@ async def test_current_transport_sequences(tmp_path, model_tls, monkeypatch, rec
                                 assert terminal["state"] in ("accepted", "running")
                                 await asyncio.sleep(0.05)
                         assert c.current.selected() == firmware.effective_limit() == case.target
-                        assert wire_limits(b.rig.bench.device_calls[before_return:]) == [case.target]
+                        # A vendor reply in flight can require a verified zero rollback before the Return retries.
+                        returned_limits = wire_limits(b.rig.bench.device_calls[before_return:])
+                        assert returned_limits[-1:] == [case.target]
+                        assert all(limit == 0 for limit in returned_limits[:-1])
                         events.append("return")
                     evidence["future_value_verified"] = True
                     evidence["physical_verified"] = True
