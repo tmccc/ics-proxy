@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0-rc9
+
 - Let a fresh session Stop reach a charger that is still drawing after an earlier Stop lost its reply or had no effect.
 - Send an exact-session protective Stop when shutdown cannot set zero current and the charger status read is unavailable.
 - Retry transient iCS errors on exact Stop and transaction meter reports, and retain rejected meter samples for diagnosis.
