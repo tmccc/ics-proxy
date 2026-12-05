@@ -335,12 +335,15 @@ async def test_armed_owner_session_tolerates_small_midnight_rewind(tmp_path, tls
 
 
 # A host resume can leave both civil and ordinary monotonic time reading before the cutoff.
+# Intent: Advance elapsed time beyond cutoff while rewinding the wall clock.
+# Why: A host suspend must not lengthen the proxy-owned overnight charge.
 async def test_overnight_cutoff_counts_suspend_despite_wall_rewind(tmp_path, tls, unused_tcp_port, monkeypatch):
     async with overnight(tmp_path, tls, unused_tcp_port, monkeypatch, charger_cutoff=True) as (rig, clock):
         async with connection(rig, "suspend-across-cutoff") as test:
             c, j, bench = test.controller, test.session.journal, rig.bench
             answer = bench.firmware.answer
 
+            # Acknowledge the exact timer only while the simulated charger is held at zero.
             def accept_cutoff(action, payload):
                 if action == "DataTransfer" and payload.get("messageId") == "delayStop":
                     assert bench.firmware.effective_limit() == 0

@@ -73,6 +73,7 @@ class TrialRig(Rig):
         self.gateway.charger.after_result = self.book.after_result
         self.gateway.attach_charger(self.charger_send)
 
+    # Capture the original resources before a Gateway creates its own journal state.
     def _prepare_resources(self, original_profile: bool, original_purpose: str) -> None:
         original = commands.set_charging_profile(
             1, original_purpose, 32, 42, stack_level=1, transaction_id=77 if original_purpose == "TxProfile" else None

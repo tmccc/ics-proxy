@@ -45,6 +45,8 @@ async def test_runtime_idle_heartbeats(
 
 
 # A failed repeat Boot withdraws presence without discarding the established vendor transport.
+# Intent: Invalidate and recover charger Boot on the same connection.
+# Why: Vendor heartbeats must stop until the current charger Boot is accepted again.
 async def test_runtime_withdraws_heartbeat_until_same_socket_boot_recovers(tmp_path, tls, admission):
     bench = Bench(tmp_path / "journal.db", tls, admission)
     try:

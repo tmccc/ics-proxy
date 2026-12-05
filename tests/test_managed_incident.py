@@ -818,6 +818,8 @@ def test_incident_keeps_independent_lifecycle_and_delivery(tmp_path, missing):
 
 
 # Exact Start and superseding Pause evidence must survive truncation of the surrounding timeline.
+# Intent: Build a Start incident from mixed exact and unrelated Pause events.
+# Why: Unrelated events must not displace the records used to explain the requested Start.
 def test_incident_keeps_exact_evidence_ahead_of_unrelated_pauses(tmp_path):
     path = tmp_path / "journal.db"
     events = tmp_path / "journal.start-events.jsonl"

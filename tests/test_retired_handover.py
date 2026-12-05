@@ -9,6 +9,7 @@ import pytest
 
 from ics_proxy_core.engine.security import SecurityError
 from ics_proxy_core.engine.store import Journal, RecoveryRequiredError
+from ics_proxy_core.engine.trial_resources import ResourceBook
 from tests.connected_rig import connected_bench
 from tests.tls_support import tls as tls
 
@@ -71,6 +72,7 @@ async def test_completed_retired_handover_remains_readable(tmp_path, tls, unused
     async with connected_bench(tmp_path, tls, unused_tcp_port) as rig:
         record = {"stage": "complete", "vehicle": {"old": [1, 2, 3]}, "sentinel": "preserved"}
         with closing(Journal(rig.prepared.config.journal, rig.prepared.config.identity)) as journal:
+            ResourceBook(journal, rig.prepared.baseline)
             journal.put("connected_handover", copy.deepcopy(record))
         session = rig.session(bounded=bounded)
         assert session.journal.get("connected_handover") == record

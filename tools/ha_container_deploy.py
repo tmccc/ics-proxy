@@ -79,6 +79,7 @@ def installation_lock(backups: Path) -> Iterator[None]:
         yield
 
 
+# Flush a staged file or its directory entry without following a final symlink.
 def sync_path(path: Path) -> None:
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     try:

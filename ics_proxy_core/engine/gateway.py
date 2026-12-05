@@ -1557,6 +1557,7 @@ class Gateway:
     async def heartbeat(self, *, can_send: Callable[[], bool]) -> bool:
         epoch = self._vendor_epoch
 
+        # Recheck vendor registration and the current charger Boot immediately before sending.
         def check() -> GateDecision:
             self._require_epoch("vendor", epoch)
             if not self._vendor_ready or not can_send():

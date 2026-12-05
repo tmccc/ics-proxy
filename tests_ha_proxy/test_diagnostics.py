@@ -271,7 +271,8 @@ async def test_unsupported_diagnostic_details_are_honestly_unavailable(actual_ha
     assert "unavailable" in explanation({"diagnostics": value, "healthy": True}, fresh=True, native_fresh=True)
 
 
-# A failed optional diagnostic query must leave the primary fault visible in the HA entity and notice.
+# Intent: surface the primary fault in both the HA entity and notice when optional diagnostics are unavailable.
+# Why: an operator still needs the available reason for the proxy's attention state.
 async def test_primary_fault_explains_problem_without_optional_details(actual_hass, peer):
     peer["state"].update(
         healthy=False,
@@ -474,7 +475,8 @@ def test_client_diagnostics_keeps_the_release_candidate_version(tmp_path, monkey
     assert diagnostics.client_build_info() == {"version": "1.8.0-rc2", "build": None, "source_sha256": None}
 
 
-# Package files can change in place while the deployment directory itself stays intact.
+# Intent: withhold client build details when an installed file changes during inspection.
+# Why: the deployment directory can stay intact while individual files come from different builds.
 def test_client_diagnostics_refuses_build_changed_during_read(tmp_path, monkeypatch):
     from custom_components.ics_proxy import diagnostics
 
@@ -484,6 +486,7 @@ def test_client_diagnostics_refuses_build_changed_during_read(tmp_path, monkeypa
     (tmp_path / "entry.py").write_text("BUILD = 'original'\n")
     read = Path.read_bytes
 
+    # Replace the manifest contents in place while the source hash is being read.
     def install_during_read(path):
         data = read(path)
         if path.name == "entry.py":

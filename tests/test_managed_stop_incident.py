@@ -308,6 +308,8 @@ def test_joined_stop_outcomes_and_incident_report_agree(
 
 
 # Both stored and buffered siblings can keep an exact logical request from settling as rejected.
+# Intent: Settle a logical Stop with a rejected wire and a second exact wire outcome.
+# Why: A logical Stop must not fail while an exact sibling attempt can still satisfy it.
 @pytest.mark.parametrize("sibling_reply", ["Accepted", "Rejected", None])
 @pytest.mark.parametrize("buffered", [True, False])
 def test_logical_stop_requires_all_exact_wire_rejections(tmp_path, sibling_reply, buffered):
@@ -336,6 +338,8 @@ def test_logical_stop_requires_all_exact_wire_rejections(tmp_path, sibling_reply
 
 
 # Older request-only evidence cannot choose one wire, while exact per-wire evidence retains each reply.
+# Intent: Render a Stop incident with request-level evidence from conflicting wires.
+# Why: A request reference alone cannot support a definite outcome for one wire.
 def test_stop_incident_reports_ambiguous_request_only_fallback(tmp_path):
     path, events = tmp_path / "journal.db", tmp_path / "events.jsonl"
     with closing(Journal(path, "test-charger")) as journal:

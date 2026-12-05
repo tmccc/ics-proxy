@@ -121,6 +121,8 @@ async def test_status_refresh_projects_new_and_settled_lifecycle_queue(tmp_path,
 
 
 # A fault latched between polls supersedes the cached healthy state and both Start hints.
+# Intent: Read management status after a fault latches and before the next poll.
+# Why: A cached healthy status must not keep controls available after authority is withdrawn.
 async def test_live_status_projects_new_latched_fault_before_poll(tmp_path, tls, unused_tcp_port, monkeypatch):
     async with adjustable(tmp_path, tls, unused_tcp_port, monkeypatch) as b:
         c = b.controller

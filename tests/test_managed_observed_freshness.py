@@ -100,7 +100,8 @@ async def test_auxiliary_audit_retires_older_displayed_power(tmp_path, tls, unus
         await actual_stop(b, local)
 
 
-# Native power and plan evidence belong to the same session only if the opening and closing reads agree.
+# Intent: refuse an open audit when its two session reads disagree or a plan marker is malformed.
+# Why: power and plan evidence must describe the same session before the proxy can use them together.
 @pytest.mark.parametrize(
     ("change", "error"),
     [
@@ -121,6 +122,7 @@ async def test_connected_open_sample_rechecks_session_and_plan(
         read = peer.native
         session_reads = 0
 
+        # Simulate malformed markers or a session change between the audit's two reads.
         def native(key):
             nonlocal session_reads
             result = read(key)
@@ -145,12 +147,14 @@ async def test_connected_open_sample_rechecks_session_and_plan(
         assert (await healthy(c))["power_w"] == 1440
 
 
-# The connected reading preserves the exact category of an invalid inventory or history.
+# Intent: preserve the cause of a native inventory or history refusal through the connected parser.
+# Why: recovery diagnostics need to identify which evidence failed validation.
 @pytest.mark.parametrize(("key", "stage"), [("SMART", "resources"), ("TRANSACTIONS", "history")])
 async def test_connected_parsing_preserves_native_error_stage(tmp_path, tls, unused_tcp_port, monkeypatch, key, stage):
     async with ready(tmp_path, tls, unused_tcp_port, monkeypatch) as b:
         read = b.rig.peer.native
 
+        # Alter only the selected native response and retain the rest of the audit fixture.
         def native(field):
             result = read(field)
             if field == key:
@@ -168,7 +172,8 @@ async def test_connected_parsing_preserves_native_error_stage(tmp_path, tls, unu
         assert (await healthy(b.controller))["owner_control_enabled"]
 
 
-# An auxiliary open observation can arrive while the journal and previous periodic idle sample still agree.
+# Intent: refuse Start and current selection after a newer native audit finds an open session.
+# Why: the journal and the previous periodic sample can still agree that the charger is idle.
 async def test_newer_open_audit_blocks_current_and_start_admission(tmp_path, tls, unused_tcp_port, monkeypatch):
     async with adjustable(tmp_path, tls, unused_tcp_port, monkeypatch) as b:
         c, j, firmware = b.controller, b.session.journal, b.rig.bench.firmware
@@ -192,7 +197,8 @@ async def test_newer_open_audit_blocks_current_and_start_admission(tmp_path, tls
         assert c.current_admission_sample() is not None
 
 
-# The cached sample still has immediate monotonic and wall ages after the wall clock is rewound on resume.
+# Intent: expire cached native proof after suspend using the boot clock.
+# Why: wall time can be reset on resume, while the monotonic clock used for running time excludes suspend.
 async def test_live_status_expires_native_proof_across_suspend(tmp_path, tls, unused_tcp_port, monkeypatch):
     elapsed = 1000.0
     monkeypatch.setattr(native_bounded_handover, "host_boottime", lambda: elapsed)

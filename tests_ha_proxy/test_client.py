@@ -871,7 +871,8 @@ async def test_management_example_matches_configuration_form(actual_hass):
     assert result["data_schema"]({"token": TOKEN})["port"] == json.loads(example.read_text())["port"]
 
 
-# Reconfigure only after authenticating the updated port and token, while keeping the original HA entry.
+# Intent: authenticate a new management port and token before reloading the existing entry.
+# Why: a failed rotation must leave the working settings intact, and a successful one retains entity identity.
 async def test_reconfigure_reloads_existing_entry_with_new_management_settings(actual_hass, peer):
     hass = actual_hass
     entry = await setup(hass, peer)
@@ -899,7 +900,8 @@ async def test_reconfigure_reloads_existing_entry_with_new_management_settings(a
     assert set(peer["commands"]) == {"status"}
 
 
-# Corrupt scalar observations still leave binary states unknown while the status frame is fresh.
+# Intent: report unknown binary states for malformed measurements and flags in a fresh status frame.
+# Why: coercing those values can report charging, a connection or a verified hold without evidence.
 @pytest.mark.parametrize("power", [True, float("nan"), float("inf"), -1])
 async def test_malformed_measurements_and_flags_do_not_report_binary_state(actual_hass, peer, power):
     peer["state"].update(power_w=power, vehicle_connected="yes", cloud_connected=1, local_hold_verified="false")
@@ -1050,13 +1052,15 @@ async def test_normal_start_requires_fresh_readiness(actual_hass, peer, change):
     assert set(peer["commands"]) == {"status"}
 
 
-# A fresh press can expire while waiting for the connection upgrade. Its successor may still use Pause.
+# Intent: refuse a Start that expires during connection setup and still allow a restrictive Pause.
+# Why: a button can be available at press time even though its evidence expires before the command is sent.
 async def test_positive_button_rechecks_freshness_at_write(actual_hass, peer):
     hass = actual_hass
     entry = await setup(hass, peer)
     entity = "button.ics_proxy_start"
     assert hass.states.get(entity).state != "unavailable"
 
+    # Expire the coordinator sample after submission and before the management socket can write.
     async def expire_before_upgrade():
         entry.runtime_data.received_at = time.monotonic() - 16
 

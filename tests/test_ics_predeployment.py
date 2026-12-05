@@ -207,6 +207,8 @@ def test_predeployment_runtime_does_not_walk_outside_package_roots(tmp_path, mon
             checks.runtime_content_digest([str(site), str(extra)], [str(site)])
 
 
+# Intent: Reject both direct and linked import paths through excluded bytecode caches.
+# Why: An unhashed cache path must never supply imports to a qualified runtime.
 def test_runtime_digest_rejects_importable_paths_through_excluded_cache(tmp_path):
     site = tmp_path / "site-packages"
     package = site / "__pycache__" / "package"
@@ -218,6 +220,8 @@ def test_runtime_digest_rejects_importable_paths_through_excluded_cache(tmp_path
         checks.runtime_content_digest([str(site), str(package)], [str(site)])
 
 
+# Intent: Probe a runtime with a declarative .pth path and then an executable hook.
+# Why: Release checks must fingerprint installed packages without executing .pth code.
 def test_runtime_probe_accepts_path_only_pth_and_refuses_executable_startup(tmp_path):
     directory = tmp_path / "python"
     venv.EnvBuilder(with_pip=False).create(directory)

@@ -376,6 +376,8 @@ def test_private_events_rotate_and_refuse_symlink_target(tmp_path: Path) -> None
     assert private.read_bytes() == b"preserved"
 
 
+# Intent: Open a hard-linked event output through both append and rotation paths.
+# Why: The recorder must leave an unrelated file unchanged.
 @pytest.mark.parametrize("maximum", [1, 100])
 def test_private_events_refuse_hardlink_before_append_or_rotation(tmp_path: Path, maximum: int) -> None:
     target = tmp_path / "unrelated.json"

@@ -119,6 +119,8 @@ async def test_prototype_start_crash_before_ack_and_retry(tmp_path: Path) -> Non
 
 
 # New reports must use the same energy precision as the independent native recovery record.
+# Intent: Submit a new Start with a fractional watt-hour reading.
+# Why: Only readings compatible with native closure recovery can create a new session.
 async def test_new_start_requires_whole_watt_hours(tmp_path: Path) -> None:
     rig = Rig(tmp_path / "journal.db")
     try:
@@ -135,6 +137,8 @@ async def test_new_start_requires_whole_watt_hours(tmp_path: Path) -> None:
 
 
 # A historical report keeps its exact transaction and can still be closed by a valid Stop report.
+# Intent: Retry a previously accepted fractional Start against its original receipt.
+# Why: Stricter admission must still recognize and close a known legacy session.
 async def test_legacy_fractional_start_retry_preserves_exact_session(tmp_path: Path) -> None:
     rig = Rig(tmp_path / "journal.db")
     try:

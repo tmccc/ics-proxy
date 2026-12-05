@@ -25,12 +25,15 @@ def profile_limit(frame):
 
 
 # A bounded close failure keeps the journal for a cancelled runtime child still finishing its work.
+# Intent: Let retirement time out with a journal user still running, then retry cleanup.
+# Why: A replacement must wait for the previous owner to release the journal safely.
 async def test_runtime_retirement_timeout_keeps_journal_owned_until_retry(tmp_path, tls, unused_tcp_port):
     async with managed_bench(tmp_path, tls, unused_tcp_port) as rig:
         session = managed_session(rig)
         started, release = asyncio.Event(), asyncio.Event()
         journal = session.journal
 
+        # Keep a journal user alive beyond cancellation until the test releases it.
         async def late_journal_user():
             started.set()
             try:

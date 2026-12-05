@@ -121,6 +121,7 @@ SAMPLE_CHOICES = {
 }
 
 
+# Only literal string values can match an enumerated observation field.
 def one_of(value: Any, choices: frozenset[str]) -> bool:
     return isinstance(value, str) and value in choices
 

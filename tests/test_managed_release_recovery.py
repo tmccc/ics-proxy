@@ -28,6 +28,8 @@ from tests.tls_support import tls as tls
 
 
 # Replacement can lower the owned station limit after interrupted Return without taking over an unknown session.
+# Intent: Recover interrupted Return with an independently visible untracked session.
+# Why: Uncertain native activity needs verified zero before the owner can resume release.
 @pytest.mark.parametrize(
     ("mode", "profile_acknowledged", "profile_matches"),
     [("paused", False, True), ("app", True, True), ("paused", True, False)],

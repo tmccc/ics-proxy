@@ -681,6 +681,7 @@ class TrialSession:
         finally:
             await self._finish_close(verified=verified, uncertain=uncertain)
 
+    # Release the journal only after runtime retirement and final receipt settlement.
     async def _finish_close(self, *, verified: bool, uncertain: bool) -> None:
         # A failed runtime retirement can still have journal users. Keep the database and owner lock until a
         # complete retirement succeeds, and make status printable even if SQLite is no longer available.

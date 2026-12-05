@@ -22,6 +22,8 @@ from tests.prototype_rig import START, Rig
 from tests.trial_peer import info
 
 
+# Intent: Check the handling of non-ASCII tags and their ASCII lookalikes.
+# Why: A lookalike must not acquire local authority or inherit a cached approval.
 def test_local_tags_and_cached_authority_use_the_ascii_identity_boundary() -> None:
     policy = Policy(allowed_tags=frozenset({"TESTK"}))
     assert policy.is_local_tag("testk")

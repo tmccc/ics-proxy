@@ -132,12 +132,15 @@ def test_failed_activation_respects_restart_boundary(tmp_path, monkeypatch, repl
 
 
 # A signal after the rename syscall may be raised before the exchange wrapper returns.
+# Intent: Interrupt the installer after the directory swap.
+# Why: An interrupted preflight must leave the previous integration installed.
 def test_interrupted_exchange_restores_previous_component(tmp_path, monkeypatch):
     old = {"manifest.json": b'{"domain":"ics_proxy"}', "__init__.py": b"VALUE = 1\n"}
     new = old | {"__init__.py": b"VALUE = 2\n"}
     install(tmp_path, "ics_proxy", *archive(old))
     exchange = ha_container_deploy.exchange_directories
 
+    # Interrupt immediately after the swap while leaving the rollback exchange callable.
     def interrupt_once(staged, target):
         exchange(staged, target)
         monkeypatch.setattr(ha_container_deploy, "exchange_directories", exchange)

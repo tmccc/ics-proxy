@@ -60,6 +60,7 @@ def check_spec_path(config: TrialConfig, path: Path) -> None:
         raise SecurityError("managed specification must not alias service outputs")
 
 
+# Validate the opened event file before any append or rotation.
 def _open_event_file(path: Path) -> tuple[int, int]:
     descriptor = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:

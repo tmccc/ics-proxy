@@ -233,6 +233,8 @@ async def test_legacy_baseline_repair_rejects_nonpristine_state(tmp_path, tls, u
         assert rig.bench.device_calls == []
 
 
+# Intent: Open several preexisting journal shapes whose original baseline is missing.
+# Why: A refused startup must retain the saved phase and recovery work.
 @pytest.mark.parametrize("state", ["blocked", "prepared", "inflight-outbox"])
 async def test_missing_baseline_does_not_change_existing_journal(tmp_path, tls, unused_tcp_port, state):
     async with connected_bench(tmp_path, tls, unused_tcp_port) as rig:

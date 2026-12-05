@@ -325,6 +325,8 @@ async def test_delay_stop_exact_omission_and_active_mapping(tmp_path: Path) -> N
 
 
 # A queued legacy write must be evaluated against the Boot that received it.
+# Intent: Hold a legacy cloud write while the charger announces a newer Boot.
+# Why: An older Boot cannot authorize a write on the new one.
 async def test_legacy_cloud_write_waiting_for_charger_cannot_cross_a_new_boot(tmp_path: Path) -> None:
     rig = Rig(tmp_path / "journal.db")
     try:

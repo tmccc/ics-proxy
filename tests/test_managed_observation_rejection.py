@@ -71,6 +71,8 @@ REPORTS = [
 ]
 
 
+# Intent: Send malformed OCPP observation metadata through report intake.
+# Why: Invalid enum values must not become accepted charger telemetry.
 @pytest.mark.parametrize(
     ("action", "payload"),
     [

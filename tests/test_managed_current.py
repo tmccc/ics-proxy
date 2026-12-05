@@ -56,6 +56,8 @@ async def test_failed_native_poll_retires_positive_command_admission(tmp_path, t
 
 
 # A current selection requires the same closed-zero evidence at admission and at the worker.
+# Intent: Attempt a current change with an idle charger that still advertises output.
+# Why: Zero measured power alone does not establish the closed-zero condition required for admission.
 async def test_current_rejects_idle_nonzero_output_limit_before_admission(tmp_path, tls, unused_tcp_port, monkeypatch):
     async with adjustable(tmp_path, tls, unused_tcp_port, monkeypatch) as test:
         c, rig = test.controller, test.rig

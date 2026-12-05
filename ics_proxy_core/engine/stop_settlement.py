@@ -258,8 +258,8 @@ class StopRejections:
     # A logical refusal requires at least one exact wire, all of whose replies must be definite rejections.
     def owner_refusal(self, request: str, local: str) -> str:
         return (
-            f"EXISTS (SELECT 1 FROM {self.owner} w WHERE w.request={request} AND w.local={local} "
-            "GROUP BY w.request,w.local HAVING COUNT(*)=SUM(w.reply IS 'Rejected'))"
+            f"((SELECT MIN(w.reply IS 'Rejected') FROM {self.owner} w "
+            f"WHERE w.request={request} AND w.local={local}) IS 1)"
         )
 
     # An owner Stop can have multiple charger calls under the same request.
