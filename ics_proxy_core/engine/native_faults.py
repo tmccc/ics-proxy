@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from .security import SecurityError
+from .security import SecurityError, StaleEvidenceError
 
 if TYPE_CHECKING:
     from .trial_handover_evidence import HandoverEvidence
@@ -27,6 +27,15 @@ class NativeContentError(SecurityError):
     def __init__(self, stage: StrictStage, detail: str) -> None:
         super().__init__(detail)
         self.stage = stage
+
+
+class NativeSessionClosedDuringAuditError(StaleEvidenceError):
+    """A known open marker was followed by a valid closed marker in the same audit."""
+
+    # Carry the opening ID so cleanup can retry only the closure it is already waiting for.
+    def __init__(self, local: int) -> None:
+        super().__init__("native session changed during the connected audit")
+        self.local = local
 
 
 @dataclass(frozen=True)
@@ -102,6 +111,8 @@ class MeasuredOutputLimitError(SecurityError):
 
 # Preserve established operator diagnostic names while typed source causes remain private control flow.
 def diagnostic_type(error: Exception) -> str:
+    if isinstance(error, NativeSessionClosedDuringAuditError):
+        return "StaleEvidenceError"
     return "SecurityError" if isinstance(error, NativeContentError | _NativeMeasurementError) else type(error).__name__
 
 

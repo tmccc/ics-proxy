@@ -110,6 +110,7 @@ async def test_auxiliary_audit_retires_older_displayed_power(tmp_path, tls, unus
         ("plan", StaleEvidenceError),
         ("invalid-marker", NativeContentError),
         ("null-marker", NativeContentError),
+        ("malformed-close", NativeContentError),
     ],
 )
 async def test_connected_open_sample_rechecks_session_and_plan(
@@ -135,7 +136,9 @@ async def test_connected_open_sample_rechecks_session_and_plan(
                     if change == "plan":
                         session["_setPlanId"] = 10
                     else:
-                        session["_transactionId"] = -1 if change == "closed" else local + 1
+                        session["_transactionId"] = local + 1 if change == "transaction" else -1
+                        if change == "malformed-close":
+                            session["_setPlanId"] = None
             return result
 
         with monkeypatch.context() as transition:

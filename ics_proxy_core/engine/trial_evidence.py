@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from ..constants import HUB_PROFILE_ID
-from .native_faults import NativeContentError
+from .native_faults import NativeContentError, NativeSessionClosedDuringAuditError
 from .native_http import NativeTransportUnavailableError, read_native
 from .policy import DeniedError, integer, number
 from .schedule_clock import host_boottime
@@ -274,9 +274,11 @@ class NativeObserver:
                     latest = _session_list(latest_value)
                     if latest is None:
                         raise NativeContentError("content", "complete native session verification is required")
-                    if latest != session or native_session_plan_id(before) != native_session_plan_id(
-                        latest_value["saveData"]["sessionList"][0]
-                    ):
+                    initial_plan = native_session_plan_id(before)
+                    latest_plan = native_session_plan_id(latest_value["saveData"]["sessionList"][0]) if latest else None
+                    if latest and latest[0] <= 0:
+                        raise NativeSessionClosedDuringAuditError(session[0])
+                    if latest != session or initial_plan != latest_plan:
                         raise StaleEvidenceError("native session changed during the connected audit")
                 elif session == () or _closed_session_disagrees(session, values):
                     latest = _session_list(await self._read("statistics", "SESSION"))

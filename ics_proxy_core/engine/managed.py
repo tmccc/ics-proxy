@@ -716,7 +716,7 @@ class ManagedController:
         self.native_unavailable += 1
         self.record_optional_native_failure(
             {
-                "type": type(error).__name__,
+                "type": diagnostic_type(error),
                 "detail": str(error)[:1024],
                 "at_epoch": time.time(),
                 "availability_only": True,

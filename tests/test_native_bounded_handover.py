@@ -329,7 +329,11 @@ async def test_unknown_native_transaction_is_not_adopted_or_stopped(
 # Why: cleanup must retain actual Start/Stop history and cloud acknowledgements rather than manufacture closure.
 @pytest.mark.parametrize("first_report", ["together", "native", "ocpp"])
 async def test_native_cleanup_waits_for_actual_known_stop_and_preserves_its_history(
-    tmp_path: Path, tls: tuple[ssl.SSLContext, ssl.SSLContext, Path], unused_tcp_port: int, first_report: str
+    tmp_path: Path,
+    tls: tuple[ssl.SSLContext, ssl.SSLContext, Path],
+    unused_tcp_port: int,
+    first_report: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async with native_ready(tmp_path, tls, unused_tcp_port) as (rig, session, charger):
         await session.command({"command": "release"})
@@ -347,6 +351,17 @@ async def test_native_cleanup_waits_for_actual_known_stop_and_preserves_its_hist
             assert not cleanup.done() and session.journal.active() == actual
             assert not any(frame[2] == "ClearChargingProfile" for frame in rig.bench.device_calls)
             stopped = {"transactionId": actual, "timestamp": START["timestamp"], "meterStop": 2000}
+
+            # Publish native closure and its history without changing the OCPP journal.
+            def close_native() -> None:
+                rig.bench.firmware.active = None
+                rig.bench.firmware.requested_current = 0
+                rig.bench.cp, rig.bench.connection = "B", "Plug"
+                rig.peer.permission_enabled = False
+                for row in rig.bench.history:
+                    if row["transactionId"] == actual:
+                        row["stop"] = copy.deepcopy(stopped)
+
             if first_report == "ocpp":
                 assert (await rig.bench.call(charger, "native-real-stop", "StopTransaction", stopped))[0] == 3
                 rig.bench.firmware.active = actual
@@ -355,13 +370,27 @@ async def test_native_cleanup_waits_for_actual_known_stop_and_preserves_its_hist
                         row.pop("stop", None)
                 await asyncio.sleep(0.3)
                 assert not cleanup.done() and session.journal.active() is None
-            rig.bench.firmware.active = None
-            rig.bench.firmware.requested_current = 0
-            rig.bench.cp, rig.bench.connection = "B", "Plug"
-            rig.peer.permission_enabled = False
-            for row in rig.bench.history:
-                if row["transactionId"] == actual:
-                    row["stop"] = copy.deepcopy(stopped)
+                read = rig.peer.native
+                collecting = False
+                session_ids: list[int] = []
+
+                # Close after returning the opening SESSION in a new full audit, before its final SESSION.
+                def read_across_close(key: str) -> Any:
+                    nonlocal collecting
+                    response = read(key)
+                    if key == "SMART":
+                        collecting = True
+                    if key == "SESSION" and collecting:
+                        native_id = response["saveData"]["sessionList"][0]["_transactionId"]
+                        if not session_ids:
+                            assert native_id == actual
+                            close_native()
+                        session_ids.append(native_id)
+                    return response
+
+                monkeypatch.setattr(rig.peer, "native", read_across_close)
+            else:
+                close_native()
             if first_report == "native":
                 await asyncio.sleep(0.3)
                 assert not cleanup.done() and session.journal.active() == actual
@@ -369,6 +398,8 @@ async def test_native_cleanup_waits_for_actual_known_stop_and_preserves_its_hist
             if first_report != "ocpp":
                 assert (await rig.bench.call(charger, "native-real-stop", "StopTransaction", stopped))[0] == 3
             assert (await cleanup)["profiles_restored"]
+            if first_report == "ocpp":
+                assert session_ids[:3] == [actual, -1, -1]
             assert session.journal.active() is None and session.journal.next_delivery() is None
             assert any(row["transactionId"] == actual and row.get("stop") == stopped for row in rig.bench.history)
             assert [frame[3] for frame in rig.bench.device_calls if frame[2] == "RemoteStopTransaction"] == [

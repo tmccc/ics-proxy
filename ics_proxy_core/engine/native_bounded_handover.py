@@ -37,7 +37,12 @@ from .native_bounded import (
     _require_ready,
     readiness_decision,
 )
-from .native_faults import MeasuredValues, NativeContentError, _NativeMeasurementError
+from .native_faults import (
+    MeasuredValues,
+    NativeContentError,
+    NativeSessionClosedDuringAuditError,
+    _NativeMeasurementError,
+)
 from .native_history import MissingOriginalHistoryError, audit_history, inspect_history
 from .native_http import NativeTransportUnavailableError
 from .policy import DeniedError
@@ -1208,9 +1213,12 @@ class NativeBoundedHandover:
                     while True:
                         try:
                             native = await self.read()
-                        except AuditSupersededError:
+                        except (AuditSupersededError, NativeSessionClosedDuringAuditError) as error:
+                            if isinstance(error, NativeSessionClosedDuringAuditError) and error.local != closing_local:
+                                raise
+                            # Obtain a new complete observation when the known Stop crossed the read.
                             await asyncio.sleep(0.1)
-                            continue  # Retry a snapshot crossed by Stop within the same recovery deadline.
+                            continue
                         if isinstance(self.session_decision(native), Pending):
                             if not self._cleanup_closure_pending(native, closing_local):
                                 self.require_known_session(native)
