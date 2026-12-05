@@ -33,7 +33,8 @@ installation week checks both assigned runtimes. Updating a package or a linked 
 the result even when its version stays the same. Use installed packages in the interpreter's standard
 library and package directories. The release checks fingerprint individual root-managed Python startup and
 shared-library files at their distribution link targets. The checks reject editable installs and other import
-roots without walking external source trees.
+roots without walking external source trees. Executable Python .pth files are unsupported. Use the
+packaged service's Python flags in a local unit so both service and rehearsal import fresh source.
 
 Before creating a release tag, move the changes from `Unreleased` into the matching version section of
 `CHANGELOG.md`. Run `python tools/version.py check vX.Y.Z` with the intended tag.

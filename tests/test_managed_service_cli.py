@@ -376,6 +376,18 @@ def test_private_events_rotate_and_refuse_symlink_target(tmp_path: Path) -> None
     assert private.read_bytes() == b"preserved"
 
 
+@pytest.mark.parametrize("maximum", [1, 100])
+def test_private_events_refuse_hardlink_before_append_or_rotation(tmp_path: Path, maximum: int) -> None:
+    target = tmp_path / "unrelated.json"
+    target.write_bytes(b"preserved")
+    path = tmp_path / "proxy.events.jsonl"
+    path.hardlink_to(target)
+    with pytest.raises(OSError, match="without hard links"):
+        managed_proxy.event(path, {"state": "attention"}, maximum=maximum)
+    assert target.read_bytes() == path.read_bytes() == b"preserved"
+    assert not path.with_suffix(path.suffix + ".1").exists()
+
+
 # Intent: managed check validates the exact listener, mode and loaded certificate without touching device state.
 # Why: installing the service must not make its check action an implicit charger switch or Start.
 async def test_managed_check_is_dormant(

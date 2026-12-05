@@ -89,7 +89,16 @@ class Policy:
         return (
             self.owner_start_tag is not None
             and isinstance(tag, str)
-            and tag.casefold() == self.owner_start_tag.casefold()
+            and tag.isascii()
+            and tag.lower() == self.owner_start_tag.lower()
+        )
+
+    # Configured tags are ASCII. Normalize case within that alphabet.
+    def is_local_tag(self, tag: Any) -> bool:
+        return (
+            isinstance(tag, str)
+            and tag.isascii()
+            and any(tag.lower() == approved.lower() for approved in self.allowed_tags if approved.isascii())
         )
 
     # Classify known requests; opaque vendor bodies require an explicit message-specific rule.
@@ -145,9 +154,7 @@ class Policy:
             dynamic = (
                 self.trust_vendor_start_tags and isinstance(tag, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,20}", tag)
             )
-            if not isinstance(tag, str) or (
-                not any(tag.casefold() == approved.casefold() for approved in self.allowed_tags) and not dynamic
-            ):
+            if not self.is_local_tag(tag) and not dynamic:
                 raise DeniedError("start tag or connector is not allowed")
             integer(payload.get("connectorId", 1), 1, 1)
             if "chargingProfile" in payload:

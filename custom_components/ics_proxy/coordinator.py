@@ -23,6 +23,12 @@ from .session_offers import SessionCommandOffers
 DOMAIN = "ics_proxy"
 LOGGER = logging.getLogger(__name__)
 AGE_FIELDS = ("status_age_seconds", "native_age_seconds")
+COMMAND_AVAILABILITY = {
+    "start": "can_start",
+    "start_test": "can_start_test",
+    "app_control": "can_return",
+    "set_current": "can_set_current",
+}
 
 
 # Pair wall time with elapsed time so sampling variation does not look like a clock step.
@@ -83,19 +89,53 @@ class ProxyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     ) -> None:
         status = self.data or {}
         owner = status.get("management_owner")
+        owner_field = status["_management_owner_field"] if owner is not None else None
         if owner is not None and (
             action in ("start", "stop_session") or status.get("management_owner_binding") is True
         ):
-            fields[status["_management_owner_field"]] = owner
+            assert owner_field is not None
+            fields[owner_field] = owner
 
         # HA records a disable before queued unload work can invalidate the coordinator generation.
         def require_current_entry() -> None:
             if not self.entry_is_current():
                 raise ProxyError("The charger control entry is no longer active")
+            if action in COMMAND_AVAILABILITY:
+                current = self.data or {}
+                current_revision = current.get("control_revision")
+                if (
+                    not self.control_available(action)
+                    or type(current_revision) is not int
+                    or current_revision != revision
+                    or current.get("management_owner") != owner
+                    or (owner is not None and current.get("_management_owner_field") != owner_field)
+                ):
+                    raise ProxyError("The charger control request is no longer current")
             if before_write is not None:
                 before_write()
 
         await self.client.command(action, revision, before_write=require_current_entry, **fields)
+
+    # The buttons and final write boundary use the same live readiness checks.
+    def control_available(self, action: str) -> bool:
+        data = self.data or {}
+        if action == "pause":
+            return data.get("can_pause") is True
+        if not self.last_update_success or data.get(COMMAND_AVAILABILITY[action]) is not True:
+            return False
+        requested = data.get("requested_current_a", 6 if action == "start_test" else None)
+        if action == "set_current":
+            return (
+                self.fresh_native
+                and ("control_mode" in data or self.fresh_local_healthy)
+                and type(requested) is int
+                and 6 <= requested <= 32
+            )
+        if action == "start":
+            return self.fresh_local_healthy
+        if action == "start_test" and (type(requested) is not int or requested != 6):
+            return False
+        return self.fresh_healthy
 
     # Keep the existing coordinator inspection surface while its debounce belongs to the entry.
     @property

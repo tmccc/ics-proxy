@@ -78,7 +78,7 @@ async def peer():
 
     # Replies model only the documented client contract; physical authority is covered by independent core tests.
     async def endpoint(request):
-        if request.headers.get("Authorization") != "Bearer " + TOKEN:
+        if request.headers.get("Authorization") != "Bearer " + control.get("token", TOKEN):
             raise web.HTTPUnauthorized()
         socket = web.WebSocketResponse(protocols=["ics-proxy.v1"])
         if (before_handshake := control.pop("before_handshake", None)) is not None:
@@ -210,6 +210,7 @@ async def peer():
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
     control["port"] = runner.addresses[0][1]
+    control["runner"] = runner
     try:
         yield control
     finally:
@@ -369,10 +370,13 @@ async def test_session_stop_shares_the_vendor_wire_in_either_order(
         )
         try:
             await until(
-                lambda: journal.outcomes.accepted_stop(local)
-                and journal.db.execute(
-                    "SELECT 1 FROM managed_requests WHERE action='stop_session' AND state='running' LIMIT 1"
-                ).fetchone() is not None
+                lambda: (
+                    journal.outcomes.accepted_stop(local)
+                    and journal.db.execute(
+                        "SELECT 1 FROM managed_requests WHERE action='stop_session' AND state='running' LIMIT 1"
+                    ).fetchone()
+                    is not None
+                )
             )
             if first == "local":
                 await vendor_stop()
@@ -867,6 +871,43 @@ async def test_management_example_matches_configuration_form(actual_hass):
     assert result["data_schema"]({"token": TOKEN})["port"] == json.loads(example.read_text())["port"]
 
 
+# Reconfigure only after authenticating the updated port and token, while keeping the original HA entry.
+async def test_reconfigure_reloads_existing_entry_with_new_management_settings(actual_hass, peer):
+    hass = actual_hass
+    entry = await setup(hass, peer)
+    coordinator = entry.runtime_data
+    unique_id = entry.unique_id
+    site = web.TCPSite(peer["runner"], "127.0.0.1", 0)
+    await site.start()
+    port = next(address[1] for address in peer["runner"].addresses if address[1] != peer["port"])
+    token = "d" * 64
+    peer["token"] = token
+    flow = hass.config_entries.flow
+    form = await flow.async_init("ics_proxy", context={"source": "reconfigure", "entry_id": entry.entry_id})
+    assert form["step_id"] == "reconfigure"
+    refused = await flow.async_configure(form["flow_id"], {"port": port, "token": TOKEN})
+    assert refused["errors"] == {"base": "cannot_connect"}
+    assert entry.data["token"] == TOKEN and entry.data["port"] == peer["port"]
+    result = await flow.async_configure(form["flow_id"], {"port": port, "token": token})
+    assert result["type"] == "abort" and result["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done()
+    assert hass.config_entries.async_get_entry(entry.entry_id) is entry
+    assert entry.unique_id == unique_id and entry.runtime_data is not coordinator
+    assert entry.data == {"port": port, "token": token}
+    assert entry.runtime_data.data["healthy"] is True
+    assert hass.states.get("sensor.ics_proxy_power").state == "0"
+    assert set(peer["commands"]) == {"status"}
+
+
+# Corrupt scalar observations still leave binary states unknown while the status frame is fresh.
+@pytest.mark.parametrize("power", [True, float("nan"), float("inf"), -1])
+async def test_malformed_measurements_and_flags_do_not_report_binary_state(actual_hass, peer, power):
+    peer["state"].update(power_w=power, vehicle_connected="yes", cloud_connected=1, local_hold_verified="false")
+    await setup(actual_hass, peer)
+    for key in ("charging", "vehicle_connected", "cloud_connected", "local_hold_verified"):
+        assert actual_hass.states.get(f"binary_sensor.ics_proxy_{key}").state == "unknown"
+
+
 # Intent: a nearly expired reading becomes unavailable on its deadline without waiting for another successful poll.
 # Why: static age values must not keep old power, plug or last-session information visible during a slow request.
 async def test_snapshot_expires_between_polls(actual_hass, peer):
@@ -1007,6 +1048,26 @@ async def test_normal_start_requires_fresh_readiness(actual_hass, peer, change):
     assert actual_hass.states.get("button.ics_proxy_start").state == "unavailable"
     await actual_hass.services.async_call("button", "press", {"entity_id": "button.ics_proxy_start"}, blocking=True)
     assert set(peer["commands"]) == {"status"}
+
+
+# A fresh press can expire while waiting for the connection upgrade. Its successor may still use Pause.
+async def test_positive_button_rechecks_freshness_at_write(actual_hass, peer):
+    hass = actual_hass
+    entry = await setup(hass, peer)
+    entity = "button.ics_proxy_start"
+    assert hass.states.get(entity).state != "unavailable"
+
+    async def expire_before_upgrade():
+        entry.runtime_data.received_at = time.monotonic() - 16
+
+    peer["before_handshake"] = expire_before_upgrade
+    with pytest.raises(HomeAssistantError, match="request is no longer current"):
+        await hass.services.async_call("button", "press", {"entity_id": entity}, blocking=True)
+    assert set(peer["commands"]) == {"status"}
+
+    peer["before_handshake"] = expire_before_upgrade
+    await hass.services.async_call("button", "press", {"entity_id": "button.ics_proxy_pause"}, blocking=True)
+    assert peer["commands"].count("pause") == 1
 
 
 # Intent: local lifecycle labels are distinct from measured charging and disclose only the two public fields.

@@ -7,6 +7,9 @@ then add **iCS local proxy** in Devices & services. Enter the running proxy’s 
 The client connects to `127.0.0.1`, and the form’s default port of `18779` matches the
 [example management settings](../packaging/management.json.example).
 
+If the port or token changes, choose **Reconfigure** on the existing iCS local proxy entry and enter the
+current values. Home Assistant checks the connection before reloading the same entry and its entities.
+
 The proxy binds the management WebSocket to loopback. In a container setup, use a topology in which the
 Home Assistant client can reach that listener, such as the same host network. Keep the token private and
 leave the management listener off public interfaces.

@@ -253,7 +253,7 @@ class NativeHistoryReading:
         return None
 
 
-# An absent row cannot provide the visible energy, but can make that energy uncertain.
+# Retained rows cannot supply the visible energy, but can make that energy uncertain.
 def latest_completion_available(
     journal: Journal,
     completed: dict[int, tuple[int, int]],
@@ -268,9 +268,9 @@ def latest_completion_available(
     )
     checked_at = time.time() if as_of is None else as_of
     try:
-        for identifier, body in journal.db.execute("SELECT transaction_id,body FROM native_history_records"):
-            if identifier in completed or (closed is not None and identifier < closed):
-                continue
+        for identifier, body in journal.db.execute(
+            "SELECT transaction_id,body FROM native_history_records WHERE transaction_id>=?", (closed or 0,)
+        ):
             record = json.loads(body)
             if (
                 not isinstance(record, dict)
@@ -279,8 +279,18 @@ def latest_completion_available(
             ):
                 return False
             reading = NativeHistoryReading.read(record, checked_at)
+            if reading.stop == 0:
+                continue
+            visible = completed.get(identifier)
+            if visible is not None and completion_order(identifier, visible[1], visible[0], closed) == latest_order:
+                # The latest visible transaction can have a contradictory older revision in the archive.
+                if (reading.stop, reading.start) != visible or (
+                    latest_energy is not None and reading.energy != latest_energy
+                ):
+                    return False
+                continue
             other_order = completion_order(reading.identifier, reading.start, reading.stop, closed)
-            if reading.stop != 0 and not completion_agrees(latest_order, latest_energy, other_order, reading.energy):
+            if not completion_agrees(latest_order, latest_energy, other_order, reading.energy):
                 return False
     except sqlite3.Error, ValueError, TypeError, RecursionError:
         # A failed display check must not interrupt charger supervision or present a plausible older value.

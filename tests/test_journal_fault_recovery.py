@@ -139,7 +139,10 @@ def test_owner_stop_rejection_with_bounded_reply_storage(tmp_path, competing_rep
         journal.outcomes.record_owner_wire(second)
         if competing_reply is not None:
             journal.outcomes.record_owner_reply(second, [3, second.wire, {"status": competing_reply}])
-        assert journal.outcomes.buffered_stop_rejections()[0] == [(request, local, first.wire)]
+        owner, _ = journal.outcomes.buffered_stop_evidence()
+        assert [(wire.request, wire.local, wire.wire) for wire in owner if wire.reply == "Rejected"] == [
+            (request, local, first.wire)
+        ]
 
         journal.stop("stop-report", {"transactionId": local, "meterStop": 1010, "timestamp": START["timestamp"]})
         journal.db.execute("DROP TRIGGER refuse_wire")

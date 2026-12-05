@@ -10,6 +10,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import ProxyEntry
 from .coordinator import ProxyCoordinator
+from .diagnostic_view import number
 from .entity import ProxyEntity
 
 VALUES = (
@@ -57,13 +58,11 @@ class ProxyBinary(ProxyEntity, BinarySensorEntity):
         if self.key == "problem":
             return not self.coordinator.last_update_success or not self.coordinator.fresh_healthy
         if self.key == "charging":
-            power = data.get("power_w")
-            return power > 10 if isinstance(power, (int, float)) else None
+            power = number(data.get("power_w"))
+            return power > 10 if power is not None else None
         key = "charging_session_open" if self.key == "session_open" else self.key
         value = data.get(key)
-        if self.key in ("session_open", "local_hold_verified"):
-            return value if type(value) is bool else None
-        return value
+        return value if type(value) is bool else None
 
     # Publish the button capabilities from the same fresh proxy sample as the session state.
     @property

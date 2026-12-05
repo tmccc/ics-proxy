@@ -156,7 +156,9 @@ async def test_current_selection_keeps_the_initiating_destination(actual_hass, c
             await entry.runtime_data.async_refresh()
 
     peer["before_handshake"] = replace_owner
-    with pytest.raises(HomeAssistantError, match="could not confirm this request"):
+    with pytest.raises(
+        HomeAssistantError, match="request is no longer current" if refresh else "could not confirm this request"
+    ):
         await hass.services.async_call("number", "set_value", selection, blocking=True)
     assert state["requested_current_a"] == state["native_limit_a"] == state["station_ceiling_a"] == 6
     assert entry.runtime_data.management_owner == replacement
@@ -164,7 +166,7 @@ async def test_current_selection_keeps_the_initiating_destination(actual_hass, c
     await hass.services.async_call("number", "set_value", selection, blocking=True)
     assert state["requested_current_a"] == state["native_limit_a"] == state["station_ceiling_a"] == 16
     requests = [request for request in peer["requests"] if request["command"] == "set_current"]
-    assert [request["canvas_owner"] for request in requests] == [original, replacement]
+    assert [request["canvas_owner"] for request in requests] == ([replacement] if refresh else [original, replacement])
     assert all(request["revision"] == 0 and request["current_a"] == 16 for request in requests)
 
 

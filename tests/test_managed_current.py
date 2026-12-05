@@ -55,6 +55,25 @@ async def test_failed_native_poll_retires_positive_command_admission(tmp_path, t
         assert (await healthy(c))["owner_control_enabled"]
 
 
+# A current selection requires the same closed-zero evidence at admission and at the worker.
+async def test_current_rejects_idle_nonzero_output_limit_before_admission(tmp_path, tls, unused_tcp_port, monkeypatch):
+    async with adjustable(tmp_path, tls, unused_tcp_port, monkeypatch) as test:
+        c, rig = test.controller, test.rig
+        assert c.current.available(c.latest_native)
+        before = c.requests.intent()
+        mark = len(rig.bench.device_calls)
+        rig.peer.permission_enabled = True
+        await healthy(c)
+        native = c.latest_native
+        assert native is not None and native.output_limit_a > 0 and native.physical.power_w == 0
+        identifier = uuid.uuid4().hex
+        with pytest.raises(RecoveryRequiredError, match="requires fresh idle authority"):
+            c.command(identifier, "set_current", before.revision, current_a=16)
+        assert c.requests.receipt(identifier)["state"] == "not_found"
+        assert c.requests.intent() == before
+        assert len(rig.bench.device_calls) == mark
+
+
 # Intent: approved current selections preserve real app authority and native HW32.
 # Why: changing desired UI state alone is insufficient; the real owned profile and composite must confirm the setting.
 @pytest.mark.parametrize("settings", [(7,), (16,), (32,), (16, 6)])

@@ -93,6 +93,7 @@ class NativeBoundedHandover:
         self.read_sequence = 0
         self.last_resolved_read = 0
         self._stop_sample: tuple[int, ControlScope, HandoverEvidence] | None = None
+        self._full_read_lifecycle: tuple[int, tuple[int, int | None]] | None = None
         self.observation_listener: Callable[[HandoverEvidence], None] | None = None
         self.continuation_guard: Callable[[HandoverEvidence, int], GateDecision] | None = None
         self.recovery_zero_only: Callable[[], bool] | None = None
@@ -114,18 +115,21 @@ class NativeBoundedHandover:
         if not saved and gateway.journal.phase.read().value != "prepared":
             raise RecoveryRequiredError("an existing ordinary journal cannot acquire connected admission")
 
-    # The last verified native snapshot expires on the same clock and within the same limit as its admission audit.
-    def observation_age(self) -> float:
-        return time.time() - self.last_verified_at
-
-    # Report an observation's age honestly rather than treating a persisted desired limit as a live guarantee.
+    # Only a recent verified native observation on the current Boot is a live guarantee.
     def status(self) -> dict[str, Any]:
         state = self.gateway.journal.get("native_bounded_handover", {})
+        latest = self._stop_sample
         return {
             "configured": True,
             "stage": state.get("stage", "not_admitted"),
             "target_native_limit_a": managed_current_ceiling(self.gateway.journal, self.spec),
-            "native_limit_freshly_verified": 0 <= self.observation_age() <= 5,
+            "native_limit_freshly_verified": (
+                latest is not None
+                and latest[0] == self.last_resolved_read
+                and control_scope_matches(self.gateway, latest[1])
+                and latest[2].physical.observed_at == self.last_verified_at
+                and latest[2].is_fresh(5)
+            ),
             "vehicle_pause_asserted": False,
             "restoration_pending": state.get("stage") != "complete",
             "complete": state.get("stage") == "complete",
@@ -440,6 +444,8 @@ class NativeBoundedHandover:
                         return decision
                 else:
                     self.require(native, route=observed_route, closed=True)
+            if observed_route == "trial" and not stop_only:
+                self._full_read_lifecycle = sequence, gateway.journal.lifecycle_position()
             return native
 
         try:
@@ -758,6 +764,26 @@ class NativeBoundedHandover:
         ):
             return None
         return latest[2]
+
+    # A newer full audit can replace the periodic idle sample only with current closure and owned profile evidence.
+    def current_idle_admission_sample(self) -> HandoverEvidence | None:
+        g, j = self.gateway, self.gateway.journal
+        if self._full_read_lifecycle != (self.last_resolved_read, j.lifecycle_position()) or j.active() is not None:
+            return None
+        native = self._current_stop_sample(None)
+        if (
+            native is None
+            or native.physical.transaction_open
+            or not native.is_fresh(15)
+            or native.physical.observed_at != self.last_verified_at
+            or self.book.native_conflict(native.physical, owned=True) is not None
+            or not any(
+                resource.identifier == HUB_PROFILE_ID and resource.canonical.get("limit") == g.controls.desired()
+                for resource in native.physical.resources
+            )
+        ):
+            return None
+        return native
 
     # Either report can close first. Diagnostics require a fresh audit of the exact session or its closed marker.
     def owner_closure_observed(self, local: int, now: float) -> bool:

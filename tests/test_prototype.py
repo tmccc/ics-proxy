@@ -118,6 +118,41 @@ async def test_prototype_start_crash_before_ack_and_retry(tmp_path: Path) -> Non
     await recovered.close()
 
 
+# New reports must use the same energy precision as the independent native recovery record.
+async def test_new_start_requires_whole_watt_hours(tmp_path: Path) -> None:
+    rig = Rig(tmp_path / "journal.db")
+    try:
+        await rig.boot()
+        before = len(rig.charger_frames)
+        refused = await rig.charger("fractional", "StartTransaction", START | {"meterStart": 1000.5})
+        assert refused[0] == 4
+        assert rig.charger_frames[before:] == [refused]
+        assert rig.store.active() is None and rig.store.next_delivery() is None
+        whole = await rig.charger("whole", "StartTransaction", START | {"meterStart": 1000.0})
+        assert whole[0] == 3 and rig.store.active() == whole[2]["transactionId"]
+    finally:
+        await rig.close()
+
+
+# A historical report keeps its exact transaction and can still be closed by a valid Stop report.
+async def test_legacy_fractional_start_retry_preserves_exact_session(tmp_path: Path) -> None:
+    rig = Rig(tmp_path / "journal.db")
+    try:
+        legacy = START | {"meterStart": 1000.5}
+        original = rig.store.start("legacy", legacy)
+        repeated = await rig.charger("retry", "StartTransaction", legacy)
+        assert repeated[0] == 3 and repeated[2] == original
+        stop = {"transactionId": original["transactionId"], "meterStop": 1100, "timestamp": "2026-01-01T01:00:00Z"}
+        assert (await rig.charger("stop", "StopTransaction", stop))[0] == 3
+        assert rig.store.active() is None
+        assert [row[0] for row in rig.store.db.execute("SELECT action FROM outbox ORDER BY seq")] == [
+            "StartTransaction",
+            "StopTransaction",
+        ]
+    finally:
+        await rig.close()
+
+
 # Intent: an entire offline charge survives a complete engine restart and is replayed with cloud ids.
 # Why: in-memory mapping alone loses app history across Home Assistant or NAS restarts.
 async def test_prototype_completed_offline_charge_survives_restart(tmp_path: Path) -> None:

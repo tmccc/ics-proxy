@@ -20,30 +20,42 @@ if TYPE_CHECKING:
 CLIENT_BUILD_INFO = "ics_proxy_client_build_info"
 
 
-# Read the public build fields independently. A directory replacement during the read can mix two builds.
+# An in-place file change can alter a build without replacing its parent directory.
+def _file_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
+    try:
+        entry = path.stat()
+    except FileNotFoundError:
+        return None
+    return entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns, entry.st_ctime_ns
+
+
+# Bound every public field to one stable installed directory and file snapshot.
 def client_build_info() -> dict[str, str | None]:
     unknown: dict[str, str | None] = {"version": None, "build": None, "source_sha256": None}
     result = dict(unknown)
     try:
         root = Path(__file__).resolve().parent
         original = root.stat()
+        manifest_path, build_path = root / "manifest.json", root / "BUILD"
+        paths = sorted(root.glob("*.py"))
+        stamps = {path: _file_stamp(path) for path in (manifest_path, build_path, *paths)}
     except OSError:
         return unknown
     try:
-        manifest = json.loads((root / "manifest.json").read_text())
+        manifest = json.loads(manifest_path.read_text())
         version = manifest.get("version") if isinstance(manifest, dict) else None
         if isinstance(version, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-rc[0-9]+)?", version):
             result["version"] = version
     except OSError, ValueError, RecursionError:
         pass
     try:
-        build = (root / "BUILD").read_text().strip()
+        build = build_path.read_text().strip()
         if re.fullmatch(r"[a-f0-9]{7,40}(?:[+-]dirty)?", build):
             result["build"] = build
     except OSError, ValueError:
         pass
     try:
-        if paths := sorted(root.glob("*.py")):
+        if paths:
             digest = hashlib.sha256()
             for path in paths:
                 digest.update(path.name.encode() + b"\0" + path.read_bytes() + b"\0")
@@ -52,9 +64,13 @@ def client_build_info() -> dict[str, str | None]:
         pass
     try:
         current = root.stat()
+        if not samestat(original, current) or original.st_ctime_ns != current.st_ctime_ns:
+            return unknown
+        if any(_file_stamp(path) != stamp for path, stamp in stamps.items()):
+            return unknown
     except OSError:
         return unknown
-    return result if samestat(original, current) and original.st_ctime_ns == current.st_ctime_ns else unknown
+    return result
 
 
 # The download never refreshes the coordinator or requests a receipt; failed setup still has a useful empty report.

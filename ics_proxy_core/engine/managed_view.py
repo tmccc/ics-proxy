@@ -350,17 +350,12 @@ def observed_status(
     history_checked_at = time.time()
     history = summarize_charger_history(native.history, closed, as_of=history_checked_at)
     records_missing = bool(archive and (archive.get("missing_records") or archive.get("missing_attempts")))
-    # A previously completed charge can come back damaged or open under the same transaction ID.
-    check_archive = archive and (
-        records_missing
-        or not history.complete
-        or any(row.get("transactionId") != -1 and row.get("stopTime", 0) == 0 for row in native.history)
-    )
+    # Even complete visible history can disagree with an archived revision of its newest session.
     latest_known = (
         history_read
         and history.latest_completion_known
         and (
-            not check_archive
+            archive is None
             or latest_completion_available(
                 j, history.completed, closed, latest_energy=history.last_energy, as_of=history_checked_at
             )
@@ -595,11 +590,18 @@ def refresh_for_read(c: ManagedController, published: dict[str, Any]) -> dict[st
         )
     result.setdefault("last_session_energy_kwh", None)
     command_evidence_clear = result["operator_reconciliation_required"] is False
-    supervising = not c.stopping and not j.fault.latched() and not station_lost and command_evidence_clear
+    latched = j.fault.latched()
+    supervising = not c.stopping and not latched and not station_lost and command_evidence_clear
     scope_current = same_session and current == observed and supervising
     intent_current = result.get("desired_control") == intent.mode and result.get("control_revision") == intent.revision
     if not (scope_current and intent_current):
-        result.update(station_ceiling_a=None, local_charge=None, test_charge=None)
+        result.update(
+            station_ceiling_a=None,
+            local_charge=None,
+            test_charge=None,
+            normal_start_ready=False,
+            test_start_ready=False,
+        )
     published_fault = result.get("fault")
     published_pending = published_fault in (
         "current_update_pending",
@@ -616,10 +618,17 @@ def refresh_for_read(c: ManagedController, published: dict[str, Any]) -> dict[st
     if station_lost and not c.stopping:
         result.update(
             state="attention",
-            fault=j.fault.classification() if j.fault.latched() else STATION_CEILING_LOST,
-            normal_start_ready=False,
-            test_start_ready=False,
+            fault=j.fault.classification() if latched else STATION_CEILING_LOST,
         )
+    elif latched and not c.stopping:
+        # The cached poll may precede this latch. Keep a separately reported audit publication wait visible.
+        repair = c.native.repair_audits
+        saving = (
+            published_fault == "native_repair_publication_pending"
+            and repair is not None
+            and repair.pending_storage_error is not None
+        )
+        result.update(state="attention", fault=published_fault if saving else j.fault.classification())
     elif pending_fault is not None and supervising:
         result.update(state="reconciling", fault=pending_fault)
     elif not intent_current:
@@ -660,6 +669,7 @@ def refresh_for_read(c: ManagedController, published: dict[str, Any]) -> dict[st
     )
     if not fresh:
         result["last_session_energy_kwh"] = None
+        result.update(normal_start_ready=False, test_start_ready=False)
     elif result.get("charger_latest_completion_known") is True:
         try:
             same_closure = latest_closed_transaction(j) == c.status_latest_closed

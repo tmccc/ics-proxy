@@ -9,7 +9,7 @@ import pytest
 
 from ics_proxy_core.engine.native_bounded_handover import NativeBoundedHandover
 from ics_proxy_core.engine.recovery_coordinator import RecoveryCoordinator
-from tests.managed_rig import healthy, starts
+from tests.managed_rig import healthy, managed_bench, managed_session, starts
 from tests.native_fault_support import FinalReleaseHttpPeer, coroutine_locals
 from tests.native_schedule_support import timer_bench
 from tests.peer_mutation_helpers import observe_device_replies
@@ -22,6 +22,39 @@ pytestmark = pytest.mark.asyncio
 # Read actual CALLs at the independent device; this helper grants no authority or expected outcome.
 def profile_limit(frame):
     return frame[3]["csChargingProfiles"]["chargingSchedule"]["chargingSchedulePeriod"][0]["limit"]
+
+
+# A bounded close failure keeps the journal for a cancelled runtime child still finishing its work.
+async def test_runtime_retirement_timeout_keeps_journal_owned_until_retry(tmp_path, tls, unused_tcp_port):
+    async with managed_bench(tmp_path, tls, unused_tcp_port) as rig:
+        session = managed_session(rig)
+        started, release = asyncio.Event(), asyncio.Event()
+        journal = session.journal
+
+        async def late_journal_user():
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                await release.wait()
+                assert journal.db.execute("SELECT 1").fetchone()[0] == 1
+
+        worker = asyncio.create_task(late_journal_user())
+        session.runtime._session_tasks.add(worker)
+        worker.add_done_callback(session.runtime._session_tasks.discard)
+        await started.wait()
+        try:
+            with pytest.raises(RuntimeError, match="task retirement exceeded its deadline"):
+                await asyncio.wait_for(session.close(), 4)
+            assert session.closing and not session.closed and not worker.done()
+            assert session.final_status["shutdown_attempt_uncertain"] is True
+        finally:
+            release.set()
+            await worker
+        await session.close()
+        assert session.closed
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            journal.db.execute("SELECT 1")
 
 
 # Intent: session retirement must finish owned Return SQL before propagating repeated caller cancellation.

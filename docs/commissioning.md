@@ -288,7 +288,8 @@ When an uncertain vendor Start and its ambiguous delivery overlap with missing o
 acknowledge the history omission first. The acknowledgement retains the unresolved command and
 delivery for their separate reconciliation. Both steps require the existing verified zero hold.
 
-If the host and charger clocks disagreed when a legacy scheduled Start attempt fault was recorded,
+If the host and charger clocks disagreed when a legacy scheduled Start attempt fault was recorded, or more than
+one eligible attempt remains in native history,
 `acknowledge_native_history.py inspect-start-attempts` shows the saved fault and candidate attempt digests
 with their original clock readings. Use the same private config and native specification inputs with the service stopped.
 Independently confirm which charger attempt caused that specific fault before running

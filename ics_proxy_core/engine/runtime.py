@@ -519,7 +519,7 @@ class ConnectionRuntime:
         tasks = [
             asyncio.create_task(receive()),
             asyncio.create_task(self._pump(charger_current)),
-            asyncio.create_task(self._heartbeat()),
+            asyncio.create_task(self._heartbeat(charger_current)),
             asyncio.create_task(charger_presence()),
         ]
         self._session_tasks.update(tasks)
@@ -583,14 +583,14 @@ class ConnectionRuntime:
                 self._settle_delivery_status(None)
 
     # OCPP data-frame heartbeats are distinct from websocket Ping/Pong and continue through journal quarantine.
-    async def _heartbeat(self) -> None:
+    async def _heartbeat(self, can_send: Callable[[], bool]) -> None:
         while True:
-            if self.gateway.vendor_registration != "Accepted":
+            if self.gateway.vendor_registration != "Accepted" or not can_send():
                 await asyncio.sleep(self.settings.pump_interval)
                 continue
             await asyncio.sleep(self.gateway.vendor_interval)
-            await self.gateway.heartbeat()
-            self.gateway.decide(self._count_heartbeat)
+            if await self.gateway.heartbeat(can_send=can_send):
+                self.gateway.decide(self._count_heartbeat)
 
     # Count only a correlated and validated cloud heartbeat.
     def _count_heartbeat(self) -> None:

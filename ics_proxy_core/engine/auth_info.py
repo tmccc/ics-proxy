@@ -22,7 +22,9 @@ DENIAL_RETRY_BATCH = 4
 
 # Case-insensitive lookup never changes the tag actually sent on the OCPP wire or in a historical fact.
 def tag_key(tag: str) -> str:
-    return fingerprint(tag.casefold())
+    folded = tag.casefold()
+    # Keep existing ASCII receipt keys while separating any Unicode spelling that folds into ASCII.
+    return fingerprint(["unicode", folded] if not tag.isascii() and folded.isascii() else folded)
 
 
 # Preserve only actual protocol fields; parent metadata cannot itself authorize another child tag.

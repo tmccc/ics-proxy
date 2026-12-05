@@ -79,6 +79,14 @@ def installation_lock(backups: Path) -> Iterator[None]:
         yield
 
 
+def sync_path(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 # Back up the previous directory and publish only a fully validated replacement.
 def install(
     config: Path,
@@ -107,6 +115,10 @@ def install(
         }
         if actual != expected:
             raise ValueError("staged component verification failed")
+        for directory, _, names in os.walk(staged, topdown=False):
+            for name in names:
+                sync_path(Path(directory) / name)
+            sync_path(Path(directory))
 
         with installation_lock(backups):
             restart = prepare_restart() if prepare_restart is not None else None
@@ -120,34 +132,53 @@ def install(
                 backup = backups / f"{domain}-{time.time_ns()}.tar.gz"
                 pending = backup.with_suffix(".tmp")
                 try:
-                    with tarfile.open(pending, "w:gz") as package:
-                        package.add(target, arcname=domain)
+                    with pending.open("wb") as archive_file:
+                        with tarfile.open(fileobj=archive_file, mode="w:gz") as package:
+                            package.add(target, arcname=domain)
+                        archive_file.flush()
+                        os.fsync(archive_file.fileno())
                     pending.rename(backup)
+                    sync_path(backups)
                 finally:
                     pending.unlink(missing_ok=True)
-            if replacing:
-                exchange_directories(staged, target)
-            else:
-                staged.rename(target)
+            sync_path(config)
+            candidate = staged.stat()
+            try:
+                if replacing:
+                    exchange_directories(staged, target)
+                else:
+                    staged.rename(target)
+                # Preserve both sides of the exchange before discarding the old staged directory.
+                sync_path(Path(scratch))
+                sync_path(parent)
+                if restart is not None:
+                    restart[0]()
+            except (Exception, KeyboardInterrupt, SystemExit) as error:
+                # The rename may have completed immediately before Python received an interrupt.
+                published = False
+                with suppress(FileNotFoundError):
+                    published = os.path.samestat(candidate, target.lstat())
+                if not published:
+                    raise
+                # Core has not been asked to restart. Restore the old files under the same lock.
+                try:
+                    if replacing:
+                        exchange_directories(staged, target)
+                    else:
+                        target.rename(staged)
+                    sync_path(Path(scratch))
+                    sync_path(parent)
+                except OSError:
+                    raise SystemExit(f"{error} Restoring the previous installation files failed.") from None
+                if backup is not None:
+                    with suppress(OSError):
+                        backup.unlink(missing_ok=True)
+                if isinstance(error, KeyboardInterrupt):
+                    raise
+                raise SystemExit(f"{error} Restored the previous installation files.") from None
             if restart is not None:
-                check, activate = restart
                 try:
-                    check()
-                except (Exception, SystemExit) as error:
-                    # Core has not been asked to restart. Restore the old files under the same lock.
-                    try:
-                        if replacing:
-                            exchange_directories(staged, target)
-                        else:
-                            target.rename(staged)
-                    except OSError:
-                        raise SystemExit(f"{error} Restoring the previous installation files failed.") from None
-                    if backup is not None:
-                        with suppress(OSError):
-                            backup.unlink(missing_ok=True)
-                    raise SystemExit(f"{error} Restored the previous installation files.") from None
-                try:
-                    activate()
+                    restart[1]()
                 except (Exception, SystemExit) as error:
                     # Core may have restarted using the candidate. Keep those files and the previous backup.
                     raise SystemExit(f"{error} The new component remains installed.") from None

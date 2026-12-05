@@ -10,6 +10,7 @@ from typing import Any
 
 from .native_faults import NativeContentError
 from .policy import integer, number
+from .schedule_clock import host_boottime
 from .security import SecurityError
 from .store import fingerprint
 from .trial_evidence import Evidence, native_evidence
@@ -42,13 +43,18 @@ class HandoverEvidence:
     observed_monotonic: float | None = field(default=None, compare=False)
     observed_boottime: float | None = field(default=None, compare=False)
 
-    # Keep the epoch check and bound the elapsed lifetime even if the system clock changes.
+    # Bound this process-local sample by both civil time and elapsed time including host suspend.
     def is_fresh(self, max_age: float) -> bool:
-        return (
+        if not (
             self.observed_monotonic is not None
             and 0 <= time.monotonic() - self.observed_monotonic <= max_age
             and 0 <= time.time() - self.physical.observed_at <= max_age
-        )
+        ):
+            return False
+        elapsed, recorded = host_boottime(), self.observed_boottime
+        if elapsed is None or recorded is None:
+            return elapsed is None and recorded is None
+        return 0 <= elapsed - recorded <= max_age
 
     # Hash the complete private view, not a public boolean or the proxy's desired profile.
     @property
@@ -102,6 +108,16 @@ class HandoverEvidence:
 ObserveHandover = Callable[[], Awaitable[HandoverEvidence]]
 
 
+# Omission is the unmanaged-session marker. A present malformed value cannot grant that source meaning.
+def native_session_plan_id(session: dict[str, Any]) -> int | None:
+    if "_setPlanId" not in session:
+        return None
+    identifier = session["_setPlanId"]
+    if type(identifier) is not int:
+        raise NativeContentError("content", "connected native session has an invalid plan ID")
+    return identifier
+
+
 # Parse the known native tenths-of-an-ampere fields without widening the existing unplugged evidence contract.
 def handover_evidence(config: Any, values: dict[str, Any], observed_at: float) -> HandoverEvidence:
     try:
@@ -113,7 +129,7 @@ def handover_evidence(config: Any, values: dict[str, Any], observed_at: float) -
         history = values["TRANSACTIONS"]
         if physical.history is None or not isinstance(history, list):
             raise ValueError
-        plan_id = values["SESSION"]["saveData"]["sessionList"][0].get("_setPlanId")
+        plan_id = native_session_plan_id(values["SESSION"]["saveData"]["sessionList"][0])
         return HandoverEvidence(
             physical,
             fingerprint(config["bPSN"]),
@@ -128,7 +144,9 @@ def handover_evidence(config: Any, values: dict[str, Any], observed_at: float) -
             number(values["CONNECTOR"][0].get("offerCur", 0), 320) / 10,
             fingerprint(values["SETPLAN"]),
             values["SETPLAN"],
-            plan_id if type(plan_id) is int else None,
+            plan_id,
         )
+    except NativeContentError:
+        raise
     except KeyError, TypeError, ValueError, IndexError:
         raise NativeContentError("content", "complete connected-handover native evidence is required") from None

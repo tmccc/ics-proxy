@@ -253,7 +253,10 @@ def saved_joined_replies(
     wires: dict[str, tuple[str, str]] = {}
     for attempt, reply in saved_stop_replies(binding, request, limit=MAX_REPORT_EVENTS):
         status = DEFINITE_REPLIES[reply]
-        requests.setdefault((attempt.origin, attempt.identifier), status)
+        key = attempt.origin, attempt.identifier
+        if requests.setdefault(key, status) != status:
+            # A request-only fallback cannot pick a reply when distinct saved wires disagree.
+            requests[key] = UNKNOWN
         if attempt.origin == "local" and attempt.wire is not None:
             wires.setdefault(attempt.wire, (attempt.identifier, status))
     return requests, wires
@@ -286,8 +289,11 @@ def joined_attempts(
                 if reply["reply"] != "accepted":
                     reply = saved
                 saved = None
-            elif (known := saved_requests.get((origin, token))) is not None and reply["reply"] != known:
-                reply = {"reply": known, "reply_source": "joined_receipt"}
+            elif (known := saved_requests.get((origin, token))) is not None:
+                if known == UNKNOWN and reply["reply"] == "missing":
+                    reply = wire_fields("possible_dispatch")
+                elif known != UNKNOWN and reply["reply"] != known:
+                    reply = {"reply": known, "reply_source": "joined_receipt"}
             attempts.append(
                 {
                     "origin": origin,

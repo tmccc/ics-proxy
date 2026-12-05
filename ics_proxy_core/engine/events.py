@@ -29,6 +29,100 @@ STATUSES = frozenset(
         "Faulted",
     }
 )
+CONNECTOR_ERRORS = frozenset(
+    {
+        "ConnectorLockFailure",
+        "EVCommunicationError",
+        "GroundFailure",
+        "HighTemperature",
+        "InternalError",
+        "LocalListConflict",
+        "NoError",
+        "OtherError",
+        "OverCurrentFailure",
+        "OverVoltage",
+        "PowerMeterFailure",
+        "PowerSwitchFailure",
+        "ReaderFailure",
+        "ResetFailure",
+        "UnderVoltage",
+        "WeakSignal",
+    }
+)
+REPORT_STATUSES = {
+    "FirmwareStatusNotification": frozenset(
+        {"Downloaded", "DownloadFailed", "Downloading", "Idle", "InstallationFailed", "Installing", "Installed"}
+    ),
+    "DiagnosticsStatusNotification": frozenset({"Idle", "Uploaded", "UploadFailed", "Uploading"}),
+}
+SAMPLE_CHOICES = {
+    "context": frozenset(
+        {
+            "Interruption.Begin",
+            "Interruption.End",
+            "Sample.Clock",
+            "Sample.Periodic",
+            "Transaction.Begin",
+            "Transaction.End",
+            "Trigger",
+            "Other",
+        }
+    ),
+    "measurand": frozenset(
+        {
+            "Current.Export",
+            "Current.Import",
+            "Current.Offered",
+            "Energy.Active.Export.Register",
+            "Energy.Active.Import.Register",
+            "Energy.Reactive.Export.Register",
+            "Energy.Reactive.Import.Register",
+            "Energy.Active.Export.Interval",
+            "Energy.Active.Import.Interval",
+            "Energy.Reactive.Export.Interval",
+            "Energy.Reactive.Import.Interval",
+            "Frequency",
+            "Power.Active.Export",
+            "Power.Active.Import",
+            "Power.Factor",
+            "Power.Offered",
+            "Power.Reactive.Export",
+            "Power.Reactive.Import",
+            "RPM",
+            "SoC",
+            "Temperature",
+            "Voltage",
+        }
+    ),
+    "phase": frozenset({"L1", "L2", "L3", "N", "L1-N", "L2-N", "L3-N", "L1-L2", "L2-L3", "L3-L1"}),
+    "location": frozenset({"Body", "Cable", "EV", "Inlet", "Outlet"}),
+    # Retain both OCPP's legacy spelling and the spelling sent by this charger.
+    "unit": frozenset(
+        {
+            "Wh",
+            "kWh",
+            "varh",
+            "kvarh",
+            "W",
+            "kW",
+            "VA",
+            "kVA",
+            "var",
+            "kvar",
+            "A",
+            "V",
+            "K",
+            "Celcius",
+            "Celsius",
+            "Fahrenheit",
+            "Percent",
+        }
+    ),
+}
+
+
+def one_of(value: Any, choices: frozenset[str]) -> bool:
+    return isinstance(value, str) and value in choices
 
 
 # Reject naive or malformed timestamps; old event time is kept separate from receive time.
@@ -48,13 +142,19 @@ def event_time(value: Any) -> datetime:
 
 
 # Prevent a malformed but acknowledged record from poisoning all subsequent cloud delivery.
-def validate_observation(action: str, payload: dict[str, Any], journal: Journal, *, check_history: bool = True) -> None:
+def validate_observation(
+    action: str,
+    payload: dict[str, Any],
+    journal: Journal,
+    *,
+    check_history: bool = True,
+    check_protocol_choices: bool = True,
+) -> None:
     if action == "StatusNotification":
         integer(payload.get("connectorId"), maximum=1)
-        if (
-            not isinstance(payload.get("status"), str)
-            or payload["status"] not in STATUSES
-            or not isinstance(payload.get("errorCode"), str)
+        error = payload.get("errorCode")
+        if not one_of(payload.get("status"), STATUSES) or (
+            not isinstance(error, str) or check_protocol_choices and error not in CONNECTOR_ERRORS
         ):
             raise DeniedError("invalid connector status")
         if "timestamp" in payload:
@@ -93,6 +193,10 @@ def validate_observation(action: str, payload: dict[str, Any], journal: Journal,
             for sample in samples:
                 if not isinstance(sample, dict) or not isinstance(sample.get("value"), str):
                     raise DeniedError("invalid meter sample")
+                if check_protocol_choices and any(
+                    field in sample and not one_of(sample[field], choices) for field, choices in SAMPLE_CHOICES.items()
+                ):
+                    raise DeniedError("invalid meter sample metadata")
                 representation = sample.get("format", "Raw")
                 # Signed measurements are forwarded intact; only raw measurements are numeric.
                 if representation == "SignedData" and sample["value"].strip():
@@ -105,5 +209,9 @@ def validate_observation(action: str, payload: dict[str, Any], journal: Journal,
                     raise DeniedError("invalid numeric sample") from None
                 if not math.isfinite(value) or abs(value) > 1e15:
                     raise DeniedError("meter sample is not finite or bounded")
-    elif not isinstance(payload.get("status"), str):
-        raise DeniedError("invalid firmware/diagnostic status")
+    else:
+        status = payload.get("status")
+        if not isinstance(status, str) or (
+            check_protocol_choices and action in REPORT_STATUSES and status not in REPORT_STATUSES[action]
+        ):
+            raise DeniedError("invalid firmware/diagnostic status")

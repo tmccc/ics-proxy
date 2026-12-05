@@ -729,13 +729,14 @@ class CommandOutcomes:
             self._save_owner_sessions()
         self._publish_owner_start_reply()
 
-    # Receipt settlement sees a refusal while its exact wire reply awaits promotion from memory or the checkpoint.
-    def buffered_stop_rejections(self) -> tuple[list[tuple[str | None, int, str]], list[tuple[str, str]]]:
-        owner = [
-            (wire.request, wire.local, wire.wire)
-            for wire in (*self._retained_owner_replies(), *self._owner_writes.values())
-            if wire.action == "RemoteStopTransaction" and wire.reply == "Rejected" and wire.local is not None
-        ]
+    # Keep every owner wire outcome while it awaits promotion, since sibling sends can disagree.
+    def buffered_stop_evidence(self) -> tuple[list[OwnerWire], list[tuple[str, str]]]:
+        owner: dict[str, OwnerWire] = {}
+        for wire in (*self._retained_owner_replies(), *self._owner_writes.values()):
+            if wire.action == "RemoteStopTransaction" and wire.local is not None:
+                previous = owner.get(wire.wire)
+                if previous is None or previous.reply is None:
+                    owner[wire.wire] = wire
         vendor = [
             (reply.mutation, reply.wire)
             for reply in (*self._retained_vendor_replies(), *self._pending.values())
@@ -743,7 +744,7 @@ class CommandOutcomes:
             and reply.action == "RemoteStopTransaction"
             and reply.status == "Rejected"
         ]
-        return owner, vendor
+        return list(owner.values()), vendor
 
     # Recover an older Start stage only when a real reply names that exact issued Start.
     def recover_owner_start(self) -> None:

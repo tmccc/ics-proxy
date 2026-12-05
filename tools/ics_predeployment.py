@@ -170,6 +170,8 @@ def runtime_content_digest(import_paths: list[str], runtime_roots: list[str]) ->
     roots = [Path(location) for location in runtime_roots]
     for path in paths:
         resolved = path.resolve()
+        if "__pycache__" in path.parts or "__pycache__" in resolved.parts:
+            raise ValueError(f"Python runtime import location uses an excluded bytecode cache: {path}")
         if not any(path.is_relative_to(root) for root in roots) or not any(
             resolved.is_relative_to(root) for root in roots
         ):
@@ -199,6 +201,8 @@ def runtime_content_digest(import_paths: list[str], runtime_roots: list[str]) ->
                     if path.is_symlink():
                         digest.update(b"link\0" + os.fsencode(os.readlink(path)) + b"\0")
                         target = path.resolve()
+                        if target.is_dir() and "__pycache__" in target.parts:
+                            raise ValueError(f"Python runtime directory link uses an excluded bytecode cache: {path}")
                         bases = paths if target.is_dir() else roots
                         within_runtime = any(target.is_relative_to(base) for base in bases)
                         if not (within_runtime or system_runtime_link(path, target)):
@@ -239,26 +243,120 @@ def tls_library_identities(libraries: Iterable[Path], digests: dict[Path, str]) 
 
 # Bind cached results to the exact interpreter, packages and runtime files used by the release test.
 def runtime_identity(python: str, source: Path, *, homeassistant: bool = False) -> dict:
-    code = """\
+    code = r"""
 import hashlib
+import importlib.util
 import json
+import locale
+import os
 import re
 import site
-import ssl
+import stat
 import sys
 import sysconfig
 from pathlib import Path
 
 stdlib = Path(sysconfig.get_path('stdlib'))
 archive = stdlib.with_name(f'python{sys.version_info.major}{sys.version_info.minor}.zip')
-roots = [stdlib, archive, *map(Path, site.getsitepackages()), Path(site.getusersitepackages())]
+
+def runtime_roots():
+    # Virtual environment discovery can add the base interpreter's site roots.
+    return [stdlib, archive, *map(Path, site.getsitepackages()), Path(site.getusersitepackages())]
+
+# Run ordinary site discovery only after installing guards on the startup hooks it can call.
+def refuse(reason):
+    print(json.dumps({'unsupported_startup': reason}))
+    raise SystemExit(0)
+
+def checked_add_package(directory, name, known_paths):
+    try:
+        content = (Path(directory) / name).read_bytes()
+    except OSError:
+        refuse('could not inspect a Python .pth startup file')
+    try:
+        text = content.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        try:
+            text = content.decode(locale.getencoding())
+        except UnicodeDecodeError:
+            refuse('could not decode a Python .pth startup file')
+    lines = text.splitlines()
+    if any(line.startswith(('import ', 'import\t')) for line in lines):
+        if name.startswith('__editable__'):
+            refuse('editable Python installs are unsupported by release checks')
+        refuse('executable Python .pth startup files are unsupported by release checks')
+    # Consume these exact declarative lines. Reopening the file in site.addpackage could execute new content.
+    for line in lines:
+        if not line.strip() or line.startswith('#'):
+            continue
+        path, key = site.makepath(directory, line.rstrip())
+        if key not in known_paths and os.path.exists(path):
+            sys.path.append(path)
+            known_paths.add(key)
+    return known_paths
+
+def require_import_roots():
+    roots = runtime_roots()
+    for location in sys.path:
+        path = Path(location)
+        resolved = path.resolve()
+        if '__pycache__' in path.parts or '__pycache__' in resolved.parts:
+            refuse('Python runtime import location uses an excluded bytecode cache')
+        if not any(path.is_relative_to(root) for root in roots) or not any(
+            resolved.is_relative_to(root) for root in roots
+        ):
+            refuse('unrecognized Python runtime import location')
+
+exec_site = site.execsitecustomize
+def checked_exec_site():
+    require_import_roots()
+    custom = importlib.util.find_spec('sitecustomize')
+    if custom is not None:
+        module = stdlib / 'sitecustomize.py'
+        if custom.origin != str(module):
+            refuse('non-distribution Python sitecustomize is unsupported by release checks')
+        if module.resolve() != module:
+            # Match the supported root-managed distribution layout before letting Python import the hook.
+            expected = Path('/etc') / stdlib.name / module.name
+            parents = (Path('/usr/lib'), stdlib, expected.parent.parent, expected.parent)
+            try:
+                trusted = (
+                    stdlib.parent == Path('/usr/lib')
+                    and module.resolve() == expected
+                    and module.is_symlink()
+                    and module.lstat().st_uid == 0
+                    and os.readlink(module) == str(expected)
+                    and all(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
+                            for info in (parent.lstat() for parent in parents))
+                )
+                target = expected.lstat()
+                trusted = trusted and stat.S_ISREG(target.st_mode) and target.st_uid == 0 and not target.st_mode & 0o022
+            except OSError:
+                trusted = False
+            if not trusted:
+                refuse('unrecognized Python distribution sitecustomize link')
+    exec_site()
+
+def checked_exec_user_site():
+    require_import_roots()
+    if importlib.util.find_spec('usercustomize') is not None:
+        refuse('Python usercustomize is unsupported by release checks')
+
+site.addpackage = checked_add_package
+site.execsitecustomize = checked_exec_site
+site.execusercustomize = checked_exec_user_site
+site.main()
+require_import_roots()
+
+import ssl
+
 with Path(sys.executable).open('rb') as stream:
     executable_sha256 = hashlib.file_digest(stream, 'sha256').hexdigest()
 libraries = set()
 try:
     with Path('/proc/self/maps').open() as mappings:
         for line in mappings:
-            fields = line.rstrip('\\n').split(maxsplit=5)
+            fields = line.rstrip('\n').split(maxsplit=5)
             if len(fields) == 6 and fields[5].startswith('/'):
                 path = fields[5]
                 if re.fullmatch(sys.argv[1], Path(path.removesuffix(' (deleted)')).name):
@@ -272,7 +370,7 @@ print(json.dumps({
     'executable': sys.executable,
     'executable_sha256': executable_sha256,
     'import_paths': sys.path,
-    'runtime_roots': list(map(str, roots)),
+    'runtime_roots': list(map(str, runtime_roots())),
     'openssl_libraries': sorted(libraries),
     'openssl_version': ssl.OPENSSL_VERSION,
 }))
@@ -281,8 +379,10 @@ print(json.dumps({
         command = [python, "-E", "-P", "-B", "-X", f"pycache_prefix={cache}"]
         env = clean_env()
         identity = json.loads(
-            subprocess.check_output([*command, "-c", code, OPENSSL_LIBRARY], cwd=source, env=env, timeout=20)
+            subprocess.check_output([*command, "-S", "-c", code, OPENSSL_LIBRARY], cwd=source, env=env, timeout=20)
         )
+        if "unsupported_startup" in identity:
+            raise ValueError(identity["unsupported_startup"])
         identity["openssl_libraries"] = tls_library_identities(map(Path, identity["openssl_libraries"]), {})
         paths = identity.pop("import_paths")
         identity["runtime_sha256"] = runtime_content_digest(paths, identity.pop("runtime_roots"))

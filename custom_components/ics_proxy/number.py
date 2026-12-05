@@ -47,14 +47,7 @@ class ProxyCurrent(ProxyEntity, NumberEntity):
     # The service proves idle closed/all-phase zero independently from manufacturer cloud connectivity.
     @property
     def available(self) -> bool:
-        data = self.coordinator.data
-        return (
-            super().available
-            and self.native_fresh
-            and data.get("can_set_current") is True
-            and ("control_mode" in data or self.coordinator.fresh_local_healthy)
-            and self.native_value is not None
-        )
+        return self.coordinator.control_available("set_current")
 
     # Send one bounded command, wait for its durable receipt, and read back status even after a lost response.
     async def async_set_native_value(self, value: float) -> None:

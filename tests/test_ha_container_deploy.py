@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from tools import ha_restart
+from tools import ha_container_deploy, ha_restart
 from tools.ha_container_deploy import install
 
 
@@ -90,7 +90,7 @@ def test_install_lock_covers_core_activation(tmp_path: Path) -> None:
 # Intent: a rejected configuration restores staged files, while an uncertain restart keeps the candidate.
 # Why: the install can undo its own preflight publication only until Core may have read the new build.
 @pytest.mark.parametrize("replacing", [False, True])
-@pytest.mark.parametrize("failure", ["configuration", "restart"])
+@pytest.mark.parametrize("failure", ["configuration", "interrupted-configuration", "restart"])
 def test_failed_activation_respects_restart_boundary(tmp_path, monkeypatch, replacing, failure):
     old = {"manifest.json": b'{"domain":"ics_proxy"}', "__init__.py": b"VALUE = 1\n"}
     new = old | {"__init__.py": b"VALUE = 2\n"}
@@ -105,6 +105,8 @@ def test_failed_activation_respects_restart_boundary(tmp_path, monkeypatch, repl
         requests.append(path)
         assert installed.read_bytes() == new["__init__.py"]
         if path == "/config/core/check_config":
+            if failure == "interrupted-configuration":
+                raise KeyboardInterrupt
             return {"result": "invalid" if failure == "configuration" else "valid"}
         raise ha_restart.ResponseError("The restart request was rejected.")
 
@@ -115,17 +117,36 @@ def test_failed_activation_respects_restart_boundary(tmp_path, monkeypatch, repl
     def prepare():
         return ha_restart.prepare_container_restart(8123, "fixture")
 
-    with pytest.raises(SystemExit):
+    with pytest.raises(KeyboardInterrupt if failure == "interrupted-configuration" else SystemExit):
         install(tmp_path, "ics_proxy", *archive(new), prepare_restart=prepare)
-    if failure == "configuration":
+    if failure in ("configuration", "interrupted-configuration"):
         assert requests == ["/config/core/check_config"]
         if replacing:
             assert installed.read_bytes() == old["__init__.py"]
         else:
             assert not installed.exists()
+        assert not list((tmp_path / ".ics_proxy-backup").glob("*.tar.gz"))
     else:
         assert requests == ["/config/core/check_config", "/services/homeassistant/restart"]
         assert installed.read_bytes() == new["__init__.py"]
+
+
+# A signal after the rename syscall may be raised before the exchange wrapper returns.
+def test_interrupted_exchange_restores_previous_component(tmp_path, monkeypatch):
+    old = {"manifest.json": b'{"domain":"ics_proxy"}', "__init__.py": b"VALUE = 1\n"}
+    new = old | {"__init__.py": b"VALUE = 2\n"}
+    install(tmp_path, "ics_proxy", *archive(old))
+    exchange = ha_container_deploy.exchange_directories
+
+    def interrupt_once(staged, target):
+        exchange(staged, target)
+        monkeypatch.setattr(ha_container_deploy, "exchange_directories", exchange)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ha_container_deploy, "exchange_directories", interrupt_once)
+    with pytest.raises(KeyboardInterrupt):
+        install(tmp_path, "ics_proxy", *archive(new))
+    assert (tmp_path / "custom_components/ics_proxy/__init__.py").read_bytes() == old["__init__.py"]
 
 
 # Intent: unsafe names, incorrect hashes and syntax errors fail before an installed component is touched.

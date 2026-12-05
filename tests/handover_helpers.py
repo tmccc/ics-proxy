@@ -39,7 +39,7 @@ class NativeVehiclePeer:
         self.requests: list[str] = []
         self.phase_fault = False
         self.permission_enabled = False
-        self.plan_session: tuple[int, int | float] | None = None
+        self.plan_session: tuple[int, int | float | None] | None = None
 
     # Produce the known device-native representation from the fake firmware's own stored profiles and real effects.
     def native(self, key: str) -> Any:
@@ -73,8 +73,11 @@ class NativeVehiclePeer:
             "TRANSACTIONS": bench.history,
             "STATE": [{"currLimit": {"USER": self.runtime_user, "HWCFG": self.hardware}}],
         }
-        if key == "SESSION" and self.plan_session is not None and bench.firmware.active == self.plan_session[0]:
-            values["SESSION"]["saveData"]["sessionList"][0]["_setPlanId"] = self.plan_session[1]
+        # An unknown origin is represented by the absence of the optional plan marker.
+        if key == "SESSION" and (plan := self.plan_session) is not None:
+            transaction, identifier = plan
+            if bench.firmware.active == transaction and identifier is not None:
+                values["SESSION"]["saveData"]["sessionList"][0]["_setPlanId"] = identifier
         return copy.deepcopy(values[key])
 
     # Serve the native observation protocol with the independent device state and its own test credential.

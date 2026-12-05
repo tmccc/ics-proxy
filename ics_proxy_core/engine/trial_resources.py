@@ -121,13 +121,6 @@ class ResourceBook:
                 r.identifier == HUB_PROFILE_ID or r.body.get("purpose") == "ChargePointMaxProfile"
             ):
                 raise SecurityError("baseline conflicts with the reserved station profile")
-        journal.db.execute(
-            "CREATE TABLE IF NOT EXISTS trial_resources("
-            "key TEXT PRIMARY KEY,desired TEXT,confirmed TEXT,state TEXT NOT NULL,observed_digest TEXT)"
-        )
-        journal.db.execute(
-            "CREATE INDEX IF NOT EXISTS trial_resources_live ON trial_resources(state) WHERE state!='absent_verified'"
-        )
         initialize_trial_baseline(journal, baseline.value())
 
     # Public health information includes no endpoints, identifiers, body contents or credentials.

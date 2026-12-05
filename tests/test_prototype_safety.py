@@ -17,8 +17,8 @@ from ics_proxy_core.engine.gateway import decode
 from ics_proxy_core.engine.policy import DeniedError, Policy
 from ics_proxy_core.engine.rpc import Peer, UnavailableError
 from ics_proxy_core.engine.store import ConflictError, RecoveryRequiredError
-from ics_proxy_core.frames import build_call_error, build_call_result
-from tests.prototype_rig import START, Rig
+from ics_proxy_core.frames import build_call, build_call_error, build_call_result
+from tests.prototype_rig import BOOT, START, Rig
 from tests.runtime_rig import until
 from tests.test_prototype_ics_writes import PLAN, POLICY, plan, ready
 
@@ -322,6 +322,27 @@ async def test_delay_stop_exact_omission_and_active_mapping(tmp_path: Path) -> N
     )
     assert (await rig.vendor("historical", "DataTransfer", payload))[0] == 4
     await rig.close()
+
+
+# A queued legacy write must be evaluated against the Boot that received it.
+async def test_legacy_cloud_write_waiting_for_charger_cannot_cross_a_new_boot(tmp_path: Path) -> None:
+    rig = Rig(tmp_path / "journal.db")
+    try:
+        await rig.boot()
+        await rig.cloud()
+        g = rig.gateway
+        first_boot = g.boot_observation
+        async with g.charger.gate.enter(10):
+            write = asyncio.create_task(
+                rig.vendor("availability", "ChangeAvailability", {"connectorId": 1, "type": "Operative"})
+            )
+            await until(lambda: bool(g.charger.gate._waiting))
+            await g.receive("charger", build_call("second-boot", "BootNotification", BOOT))
+            await until(lambda: g.boot_observation is not None and g.boot_observation != first_boot)
+        assert (await write)[0] == 4
+        assert not any(frame[0] == 2 and frame[2] == "ChangeAvailability" for frame in rig.charger_frames)
+    finally:
+        await rig.close()
 
 
 # Intent: a cancelled API waiter cannot abandon a claimed stop while it waits behind another outgoing CALL.

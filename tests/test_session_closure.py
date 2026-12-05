@@ -4,6 +4,7 @@ import time
 
 import pytest
 
+from ics_proxy_core.engine.schedule_clock import host_boottime
 from ics_proxy_core.engine.session_closure import ClosurePosition, observe_closure
 from ics_proxy_core.engine.trial_evidence import Evidence
 from ics_proxy_core.engine.trial_handover_evidence import HandoverEvidence
@@ -31,6 +32,7 @@ from ics_proxy_core.engine.trial_handover_evidence import HandoverEvidence
 @pytest.mark.parametrize("fresh", [True, False])
 def test_session_closure_requires_agreed_fresh_observations(active, native_id, native_open, draw, position, fresh):
     age = 0 if fresh else 6
+    boot_time = host_boottime()
     physical = Evidence(
         "identity",
         time.time() - age,
@@ -56,6 +58,7 @@ def test_session_closure_requires_agreed_fresh_observations(active, native_id, n
         (),
         offered_current_a=6,
         observed_monotonic=time.monotonic() - age,
+        observed_boottime=boot_time - age if boot_time is not None else None,
     )
 
     observed = observe_closure(active, native)

@@ -20,6 +20,7 @@ from ics_proxy_core.engine.stop_settlement import (
     StopPredecessors,
     predecessor_stop_reply,
     settle_saved_stop_rejections,
+    stop_receipt_rejected,
 )
 from ics_proxy_core.engine.store import Journal
 from ics_proxy_core.engine.trial_session import save_private
@@ -304,6 +305,59 @@ def test_joined_stop_outcomes_and_incident_report_agree(
         if reply is not None
     }
     assert {token: reply for token, reply in observed.items() if reply in ("accepted", "rejected")} == expected
+
+
+# Both stored and buffered siblings can keep an exact logical request from settling as rejected.
+@pytest.mark.parametrize("sibling_reply", ["Accepted", "Rejected", None])
+@pytest.mark.parametrize("buffered", [True, False])
+def test_logical_stop_requires_all_exact_wire_rejections(tmp_path, sibling_reply, buffered):
+    with closing(Journal(tmp_path / "journal.db", "test-charger")) as journal:
+        requests = ManagedRequests(journal)
+        local = journal.start("start-token", START)["transactionId"]
+        request = write_request(journal, local, dispatched=True)
+        follower = write_request(journal, local, joined=1, local_attempts=[request])
+        rejected = OwnerWire(uuid.uuid4().hex, request, request, BOOT, STOP_ACTION, local, None, "Rejected")
+        sibling = replace(rejected, wire=uuid.uuid4().hex, reply=sibling_reply)
+        journal.outcomes.record_owner_wire(rejected)
+        if buffered:
+            journal.db.execute(
+                "CREATE TEMP TRIGGER refuse_stop_wire BEFORE INSERT ON owner_command_wires "
+                "BEGIN SELECT RAISE(ABORT, 'fixture refusal'); END"
+            )
+        journal.outcomes.record_owner_wire(sibling)
+        should_reject = sibling_reply == "Rejected"
+        assert stop_receipt_rejected(journal, request) is should_reject
+        assert stop_receipt_rejected(journal, follower) is should_reject
+        predecessors = StopPredecessors(local=local, local_requests=(request,))
+        assert predecessor_stop_reply(journal.outcomes, local, predecessors) == sibling_reply
+        settle_saved_stop_rejections(journal)
+        expected = "failed" if should_reject else "running"
+        assert {requests.receipt(identifier)["state"] for identifier in (request, follower)} == {expected}
+
+
+# Older request-only evidence cannot choose one wire, while exact per-wire evidence retains each reply.
+def test_stop_incident_reports_ambiguous_request_only_fallback(tmp_path):
+    path, events = tmp_path / "journal.db", tmp_path / "events.jsonl"
+    with closing(Journal(path, "test-charger")) as journal:
+        ManagedRequests(journal)
+        local = journal.start("start-token", START)["transactionId"]
+        request = write_request(journal, local, dispatched=True)
+        accepted, rejected = (uuid.uuid4().hex for _ in range(2))
+        replies = {
+            "additional_accepted_attempts": [{"origin": "local", "identifier": request, "wire": accepted}],
+            "rejected_attempts": [{"origin": "local", "identifier": request, "wire": rejected}],
+        }
+        fallback = write_request(journal, local, state="completed", joined=1, local_attempts=[request], **replies)
+        exact = write_request(
+            journal, local, state="completed", joined=1, owner_wire_attempts=[accepted, rejected], **replies
+        )
+
+    fallback_report = stop_incident_report(path, events, request_reference=reference(fallback))
+    assert fallback_report["wire"]["joined_attempts"] == [
+        {"origin": "local", "request": reference(request), "reply": "unknown", "reply_source": None}
+    ]
+    exact_report = stop_incident_report(path, events, request_reference=reference(exact))
+    assert [attempt["reply"] for attempt in exact_report["wire"]["joined_attempts"]] == ["accepted", "rejected"]
 
 
 # Intent: read the legacy scalar accepted predecessor after its original journal row rotates out.

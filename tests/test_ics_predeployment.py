@@ -8,6 +8,7 @@ import py_compile
 import shutil
 import subprocess
 import sys
+import venv
 from pathlib import Path
 
 import pytest
@@ -111,6 +112,7 @@ def test_predeployment_runtime_identity_tracks_same_version_dependency_bytes(tmp
     # Report only the tiny fixture's import root, without starting or inspecting other installed runtimes.
     def metadata(command, **kwargs):
         assert command[1:5] == ["-E", "-P", "-B", "-X"]
+        assert command[6:8] == ["-S", "-c"]
         prefix = Path(command[5].removeprefix("pycache_prefix="))
         assert not list(prefix.iterdir())
         return json.dumps(
@@ -203,6 +205,31 @@ def test_predeployment_runtime_does_not_walk_outside_package_roots(tmp_path, mon
         runtime.setattr(Path, "walk", forbidden)
         with pytest.raises(ValueError, match="unrecognized Python runtime import location"):
             checks.runtime_content_digest([str(site), str(extra)], [str(site)])
+
+
+def test_runtime_digest_rejects_importable_paths_through_excluded_cache(tmp_path):
+    site = tmp_path / "site-packages"
+    package = site / "__pycache__" / "package"
+    package.mkdir(parents=True)
+    (site / "linked").symlink_to(package, target_is_directory=True)
+    with pytest.raises(ValueError, match="excluded bytecode cache"):
+        checks.runtime_content_digest([str(site)], [str(site)])
+    with pytest.raises(ValueError, match="excluded bytecode cache"):
+        checks.runtime_content_digest([str(site), str(package)], [str(site)])
+
+
+def test_runtime_probe_accepts_path_only_pth_and_refuses_executable_startup(tmp_path):
+    directory = tmp_path / "python"
+    venv.EnvBuilder(with_pip=False).create(directory)
+    python = directory / "bin" / "python"
+    site = next(directory.glob("lib/python*/site-packages"))
+    (site / "extra").mkdir()
+    startup = site / "fixture.pth"
+    startup.write_text("# installed package path\nextra\n")
+    assert checks.runtime_identity(str(python), tmp_path)["runtime_sha256"]
+    startup.write_text("import sys\n")
+    with pytest.raises(ValueError, match=r"executable Python \.pth startup files"):
+        checks.runtime_identity(str(python), tmp_path)
 
 
 # Intent: hash within-runtime file links and refuse an escaping link before opening its target.

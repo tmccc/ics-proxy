@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from .control_state import ControlState
 from .managed_facts import ManagedFacts
+from .native_bounded import readiness_decision
 from .recovery_contracts import ALLOW, GateDecision, Pending, Prerequisite
 from .store import fingerprint
 
@@ -104,6 +105,8 @@ def current_refusal(current: ManagedCurrentLimits, native: HandoverEvidence | No
         return "native_power_nonzero"
     if not all(value == 0 for value in native.currents_a + native.powers_w):
         return "native_phase_nonzero"
+    if isinstance(readiness_decision(native, closed=True, allow_unplugged=c.native.allow_unplugged), Pending):
+        return "native_closed_zero_pending"
     return None
 
 

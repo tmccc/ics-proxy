@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import socket
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -231,6 +233,29 @@ async def test_legacy_baseline_repair_rejects_nonpristine_state(tmp_path, tls, u
         assert rig.bench.device_calls == []
 
 
+@pytest.mark.parametrize("state", ["blocked", "prepared", "inflight-outbox"])
+async def test_missing_baseline_does_not_change_existing_journal(tmp_path, tls, unused_tcp_port, state):
+    async with connected_bench(tmp_path, tls, unused_tcp_port) as rig:
+        config = rig.prepared.config
+        reads = list(rig.peer.requests)
+        with closing(Journal(config.journal, config.identity)) as journal:
+            if state == "inflight-outbox":
+                journal.enqueue("Heartbeat", {})
+                delivery = journal.next_delivery()
+                assert delivery is not None
+                journal.mark_sent(delivery)
+            else:
+                journal.put("trial_phase", state)
+                if state == "blocked":
+                    journal.put("native_bounded_handover", {"stage": "admitted", "spec": rig.spec.value()})
+            before = sorted(journal.db.iterdump())
+        with pytest.raises(SecurityError, match="original verified baseline"):
+            construct(rig)
+        with closing(sqlite3.connect(config.journal.as_uri() + "?mode=ro", uri=True)) as db:
+            assert sorted(db.iterdump()) == before
+        assert rig.bench.device_calls == [] and rig.peer.requests == reads
+
+
 # Intent: only an empty known reply table is permitted; an orphan or unknown empty table remains blocking.
 # Why: these direct predicate controls isolate the reply-table guard from the already-blocking nonempty outbox.
 @pytest.mark.parametrize("blocker", ["orphan-reply", "unknown-empty-table"])
@@ -239,7 +264,7 @@ def test_pristine_bootstrap_reply_schema_guard_is_independent(tmp_path, blocker)
     try:
         # This is a predicate-only shape fixture, never a baseline admitted through ResourceBook or TrialSession.
         journal.put("trial_baseline", {"fixture": "schema predicate only"})
-        assert pristine_interrupted_bootstrap(journal)
+        assert pristine_interrupted_bootstrap(journal.db)
         assert journal.db.execute("SELECT COUNT(*) FROM delivery_replies").fetchone()[0] == 0
         if blocker == "orphan-reply":
             # Deliberately create an invalid orphan to ensure reply rows themselves, not another table, block repair.
@@ -268,7 +293,7 @@ def test_pristine_bootstrap_reply_schema_guard_is_independent(tmp_path, blocker)
         ):
             assert journal.db.execute("SELECT COUNT(*) FROM " + table).fetchone()[0] == 0
         before = sorted(journal.db.iterdump())
-        assert pristine_interrupted_bootstrap(journal) is False
+        assert pristine_interrupted_bootstrap(journal.db) is False
         assert sorted(journal.db.iterdump()) == before
         assert journal.get("trial_phase") is None and not journal.db.in_transaction
     finally:

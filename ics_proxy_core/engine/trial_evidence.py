@@ -12,6 +12,7 @@ from ..constants import HUB_PROFILE_ID
 from .native_faults import NativeContentError
 from .native_http import NativeTransportUnavailableError, read_native
 from .policy import DeniedError, integer, number
+from .schedule_clock import host_boottime
 from .security import SecurityError, StaleEvidenceError
 from .station import anchor_epoch
 from .store import encoded, fingerprint
@@ -244,12 +245,12 @@ class NativeObserver:
 
     # The separate connected path needs the actual native USER/HW limits and full history, not desired OCPP state.
     async def observe_handover(self) -> HandoverEvidence:
-        from .trial_handover_evidence import handover_evidence
+        from .trial_handover_evidence import handover_evidence, native_session_plan_id
 
         try:
             async with asyncio.timeout(15):
                 started = time.time()
-                elapsed_start = time.monotonic()
+                elapsed_start, started_boottime = time.monotonic(), host_boottime()
                 config = await self._read("getConfig")
                 if (
                     not isinstance(config, dict)
@@ -266,11 +267,26 @@ class NativeObserver:
                 if encoded(await self._read("getConfig")) != encoded(config):
                     raise StaleEvidenceError("native configuration changed during the connected audit")
                 session = _session_list(values["SESSION"])
-                if session == () or _closed_session_disagrees(session, values):
+                if session and session[0] > 0:
+                    # Keep later electrical and history readings bound to the same open session and source.
+                    before = values["SESSION"]["saveData"]["sessionList"][0]
+                    latest_value = await self._read("statistics", "SESSION")
+                    latest = _session_list(latest_value)
+                    if latest is None:
+                        raise NativeContentError("content", "complete native session verification is required")
+                    if latest != session or native_session_plan_id(before) != native_session_plan_id(
+                        latest_value["saveData"]["sessionList"][0]
+                    ):
+                        raise StaleEvidenceError("native session changed during the connected audit")
+                elif session == () or _closed_session_disagrees(session, values):
                     latest = _session_list(await self._read("statistics", "SESSION"))
                     if latest and len(latest) == 1 and (not session or latest[0] > 0):
                         raise StaleEvidenceError("native session changed during the connected audit")
-                return replace(handover_evidence(config, values, started), observed_monotonic=elapsed_start)
+                return replace(
+                    handover_evidence(config, values, started),
+                    observed_monotonic=elapsed_start,
+                    observed_boottime=started_boottime,
+                )
         except TimeoutError:
             raise NativeTransportUnavailableError("complete native observation exceeded its deadline") from None
 
@@ -325,6 +341,8 @@ def native_profiles(smart: Any) -> tuple[Resource, ...]:
                         raise ValueError
                     canonical = native_profile_projection(profile, connector, purpose, time.time())
                     resources.append(Resource("profile", identifier, profile, canonical))
+    except NativeContentError:
+        raise
     except ValueError, KeyError, TypeError, IndexError:
         raise NativeContentError("content", "complete native trial inventory could not be validated") from None
     if len({resource.key for resource in resources}) != len(resources):
@@ -405,5 +423,7 @@ def native_evidence(config: Any, values: dict[str, Any], observed_at: float) -> 
             if "TRANSACTIONS" in values
             else None,
         )
+    except NativeContentError:
+        raise
     except ValueError, KeyError, TypeError, IndexError:
         raise NativeContentError("content", "complete native trial inventory could not be validated") from None

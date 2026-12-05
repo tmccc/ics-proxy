@@ -417,21 +417,18 @@ async def test_ordinary_start_does_not_reach_a_replacement_destination(actual_ha
     peer["before_handshake"] = replace_owner
     if surface == "session_action":
         result = await call_session_command(hass, "start", revision=REVISION)
-        assert result["confirmed"] is False and result["request_reference"] is not None
+        assert result == {"confirmed": False, "request_reference": None}
     else:
-        with pytest.raises(HomeAssistantError, match="could not confirm this request"):
+        with pytest.raises(HomeAssistantError, match="control request is no longer current"):
             await hass.services.async_call("button", "press", {"entity_id": "button.ics_proxy_start"}, blocking=True)
-    (refused,) = [request for request in peer["requests"] if request["command"] == "start"]
-    assert refused["canvas_owner"] == CANVAS_OWNER and refused["revision"] == REVISION
+    assert "start" not in peer["commands"]
     assert entry.runtime_data.management_owner == REPLACEMENT_OWNER
     assert peer["state"]["charging_session_open"] is False
 
     assert (await call_session_command(hass, "start"))["confirmed"] is True
     assert peer["state"]["charging_session_open"] is True
-    assert [request["canvas_owner"] for request in peer["requests"] if request["command"] == "start"] == [
-        CANVAS_OWNER,
-        REPLACEMENT_OWNER,
-    ]
+    [start] = [request for request in peer["requests"] if request["command"] == "start"]
+    assert start["canvas_owner"] == REPLACEMENT_OWNER and start["revision"] == REVISION
 
 
 # Intent: revoke an ordinary Start whose management handshake still belongs to a retired integration.
@@ -577,13 +574,16 @@ async def test_other_ordinary_commands_keep_the_initiating_destination(
         await hass.services.async_call("button", "press", {"entity_id": f"button.ics_proxy_{action}"}, blocking=True)
         return None
 
+    refused_locally = refresh and action in ("app_control", "start_test")
     peer["before_handshake"] = replace_owner
     if action == "stop_session":
         result = await issue()
         assert result["confirmed"] is False and result["request_reference"] is not None
     else:
-        with pytest.raises(HomeAssistantError, match="could not confirm this request"):
+        message = "control request is no longer current" if refused_locally else "could not confirm this request"
+        with pytest.raises(HomeAssistantError, match=message):
             await issue()
+    assert peer["commands"].count(action) == (0 if refused_locally else 1)
     assert state[effect] == original
     assert entry.runtime_data.management_owner == REPLACEMENT_OWNER
 
@@ -592,7 +592,8 @@ async def test_other_ordinary_commands_keep_the_initiating_destination(
         assert result["confirmed"] is True and result["request_reference"] is not None
     assert state[effect] == value
     requests = [request for request in peer["requests"] if request["command"] == action]
-    assert [request["canvas_owner"] for request in requests] == [CANVAS_OWNER, REPLACEMENT_OWNER]
+    owners = [REPLACEMENT_OWNER] if refused_locally else [CANVAS_OWNER, REPLACEMENT_OWNER]
+    assert [request["canvas_owner"] for request in requests] == owners
     assert all(request["revision"] == REVISION for request in requests)
 
 

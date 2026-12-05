@@ -120,6 +120,22 @@ async def test_status_refresh_projects_new_and_settled_lifecycle_queue(tmp_path,
         assert "lifecycle_acknowledgement_pending" not in current["diagnostics"]["blockers"]
 
 
+# A fault latched between polls supersedes the cached healthy state and both Start hints.
+async def test_live_status_projects_new_latched_fault_before_poll(tmp_path, tls, unused_tcp_port, monkeypatch):
+    async with adjustable(tmp_path, tls, unused_tcp_port, monkeypatch) as b:
+        c = b.controller
+        published = dict(await healthy(c), running=True, certificate_remaining_seconds=86400)
+        assert published["normal_start_ready"] and published["test_start_ready"]
+        fault = "measured_output_limit_exceeded"
+        c.fault(fault)
+        live = refresh_for_read(c, published)
+        assert (live["state"], live["fault"]) == ("attention", fault)
+        assert not live["local_healthy"] and not live["owner_control_enabled"]
+        assert not live["normal_start_ready"] and not live["test_start_ready"]
+        assert not live["can_start"] and not live["can_start_test"]
+        assert published["state"] == "healthy" and published.get("fault") is None
+
+
 # Intent: fresh proof of either side of an exact owner closure explains the saved hold.
 # Why: an inconclusive lifecycle reading cannot establish readiness, but it is current diagnostic evidence.
 @pytest.mark.parametrize("ocpp_first", [False, True], ids=["native-first", "ocpp-first"])
@@ -157,7 +173,8 @@ async def test_exact_owner_closure_has_a_fresh_lifecycle_blocker(
             assert reason not in snapshot(c, live, now=c.native.last_verified_at + 6)["blockers"]
             with monkeypatch.context() as elapsed:
                 elapsed.setattr(
-                    trial_handover_evidence, "time",
+                    trial_handover_evidence,
+                    "time",
                     SimpleNamespace(time=time.time, monotonic=lambda: time.monotonic() + 6),
                 )
                 assert reason not in snapshot(c, live)["blockers"]

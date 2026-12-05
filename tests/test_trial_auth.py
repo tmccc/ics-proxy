@@ -22,6 +22,15 @@ from tests.prototype_rig import START, Rig
 from tests.trial_peer import info
 
 
+def test_local_tags_and_cached_authority_use_the_ascii_identity_boundary() -> None:
+    policy = Policy(allowed_tags=frozenset({"TESTK"}))
+    assert policy.is_local_tag("testk")
+    assert tag_key("TESTK") == tag_key("testk")
+    # A non-ASCII spelling stays a separate identity even when Unicode folds it into ASCII.
+    assert not policy.is_local_tag("TESTK")
+    assert tag_key("TESTK") != tag_key("TESTK")
+
+
 class StrictRig(Rig):
     """Independent peers can ask nested questions before acknowledging a RemoteStart."""
 

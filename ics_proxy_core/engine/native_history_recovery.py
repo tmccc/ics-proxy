@@ -75,7 +75,8 @@ def _queued_history_reports(journal: Journal) -> bool:
                 return False
             if (payload.get("transactionId") if action == "MeterValues" else None) != local:
                 return False
-            validate_observation(action, payload, journal)
+            # Previously accepted receipts retain their original protocol shape during recovery.
+            validate_observation(action, payload, journal, check_protocol_choices=False)
         except ValueError, RecoveryRequiredError:
             return False
     return True
@@ -375,7 +376,9 @@ def _reconcile(
             }
             fault_digest = fingerprint({"fault": fault, "failure": failure})
             if confirmed_attempt is None:
-                matched = any(0 <= failure["at_epoch"] - row["startTime"] <= 30 for row in candidates.values())
+                matched = len(candidates) == 1 and any(
+                    0 <= failure["at_epoch"] - row["startTime"] <= 30 for row in candidates.values()
+                )
             else:
                 matched = confirmed_attempt[0] == fault_digest and confirmed_attempt[1] in candidates
             if (

@@ -15,6 +15,7 @@ import pytest
 from ics_proxy_core.constants import HUB_PROFILE_ID
 from ics_proxy_core.engine import managed_view, native_bounded_handover, trial_evidence, trial_handover_evidence
 from ics_proxy_core.engine.managed_view import refresh_for_read
+from ics_proxy_core.engine.native_faults import NativeContentError
 from ics_proxy_core.engine.security import SecurityError, StaleEvidenceError
 from ics_proxy_core.engine.store import RecoveryRequiredError
 from ics_proxy_core.engine.trial_evidence import profile_projection
@@ -97,6 +98,116 @@ async def test_auxiliary_audit_retires_older_displayed_power(tmp_path, tls, unus
         assert fresh["stop_target"] == current["stop_target"]
         c.command(uuid.uuid4().hex, "pause", c.requests.intent().revision)
         await actual_stop(b, local)
+
+
+# Native power and plan evidence belong to the same session only if the opening and closing reads agree.
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ("transaction", StaleEvidenceError),
+        ("closed", StaleEvidenceError),
+        ("plan", StaleEvidenceError),
+        ("invalid-marker", NativeContentError),
+        ("null-marker", NativeContentError),
+    ],
+)
+async def test_connected_open_sample_rechecks_session_and_plan(
+    tmp_path, tls, unused_tcp_port, monkeypatch, change, error
+):
+    async with ready(tmp_path, tls, unused_tcp_port, monkeypatch) as b:
+        c, j, peer = b.controller, b.session.journal, b.rig.peer
+        local = await positive_flow(b, "daily")
+        await healthy(c)
+        read = peer.native
+        session_reads = 0
+
+        def native(key):
+            nonlocal session_reads
+            result = read(key)
+            if key == "SESSION":
+                session_reads += 1
+                session = result["saveData"]["sessionList"][0]
+                if change in ("invalid-marker", "null-marker"):
+                    session["_setPlanId"] = "9" if change == "invalid-marker" else None
+                elif session_reads == 2:
+                    if change == "plan":
+                        session["_setPlanId"] = 10
+                    else:
+                        session["_transactionId"] = -1 if change == "closed" else local + 1
+            return result
+
+        with monkeypatch.context() as transition:
+            transition.setattr(peer, "native", native)
+            with pytest.raises(error, match="native session"):
+                await c.native.read()
+        assert session_reads == 2 and j.active() == local
+        assert not c.native.status()["native_limit_freshly_verified"]
+        assert (await healthy(c))["power_w"] == 1440
+
+
+# The connected reading preserves the exact category of an invalid inventory or history.
+@pytest.mark.parametrize(("key", "stage"), [("SMART", "resources"), ("TRANSACTIONS", "history")])
+async def test_connected_parsing_preserves_native_error_stage(tmp_path, tls, unused_tcp_port, monkeypatch, key, stage):
+    async with ready(tmp_path, tls, unused_tcp_port, monkeypatch) as b:
+        read = b.rig.peer.native
+
+        def native(field):
+            result = read(field)
+            if field == key:
+                if key == "TRANSACTIONS":
+                    return {}
+                profiles = result["conn0"]["ChargePointMaxProfile"]
+                profiles.append(copy.deepcopy(profiles[0]))
+            return result
+
+        with monkeypatch.context() as invalid:
+            invalid.setattr(b.rig.peer, "native", native)
+            with pytest.raises(NativeContentError) as failure:
+                await b.controller.native.read()
+        assert failure.value.stage == stage
+        assert (await healthy(b.controller))["owner_control_enabled"]
+
+
+# An auxiliary open observation can arrive while the journal and previous periodic idle sample still agree.
+async def test_newer_open_audit_blocks_current_and_start_admission(tmp_path, tls, unused_tcp_port, monkeypatch):
+    async with adjustable(tmp_path, tls, unused_tcp_port, monkeypatch) as b:
+        c, j, firmware = b.controller, b.session.journal, b.rig.bench.firmware
+        await healthy(c)
+        previous = c.current_admission_sample()
+        assert previous is not None and not previous.physical.transaction_open
+        try:
+            firmware.active = 9000111
+            assert (await c.native.read()).physical.transaction_open and j.active() is None
+            assert c.current_native_sample() is previous and c.current_admission_sample() is None
+            intent = c.requests.intent()
+            for action, extra in (("start", {}), ("set_current", {"current_a": 16})):
+                request = uuid.uuid4().hex
+                with pytest.raises(RecoveryRequiredError, match="fresh idle authority"):
+                    c.command(request, action, intent.revision, **extra)
+                assert c.requests.receipt(request)["state"] == "not_found"
+            assert c.requests.intent() == intent and not starts(b.rig)
+        finally:
+            firmware.active = None
+        await healthy(c)
+        assert c.current_admission_sample() is not None
+
+
+# The cached sample still has immediate monotonic and wall ages after the wall clock is rewound on resume.
+async def test_live_status_expires_native_proof_across_suspend(tmp_path, tls, unused_tcp_port, monkeypatch):
+    elapsed = 1000.0
+    monkeypatch.setattr(native_bounded_handover, "host_boottime", lambda: elapsed)
+    monkeypatch.setattr(trial_handover_evidence, "host_boottime", lambda: elapsed)
+    async with adjustable(tmp_path, tls, unused_tcp_port, monkeypatch) as b:
+        c = b.controller
+        published = dict(await healthy(c), running=True, certificate_remaining_seconds=86400)
+        current = refresh_for_read(c, published)
+        assert current["healthy"] and current["normal_start_ready"]
+        assert c.native.status()["native_limit_freshly_verified"]
+        elapsed += 60
+        stale = refresh_for_read(c, published)
+        assert not stale["local_healthy"] and not stale["normal_start_ready"] and not stale["can_start"]
+        assert stale["native_age_seconds"] is None
+        assert not c.native.status()["native_limit_freshly_verified"]
 
 
 # Intent: record a genuine Stop when the optional tag cache cannot be read.
@@ -547,12 +658,14 @@ async def test_periodic_idle_sample_is_scoped_to_its_boot(tmp_path, tls, unused_
         await healthy(c)
         previous = c.current_native_sample()
         assert previous is not None
+        assert c.native.status()["native_limit_freshly_verified"]
 
         reply = await rig.rig.bench.call(rig.charger, "new-boot-before-next-poll", "BootNotification", BOOT)
         assert reply[0] == 3
+        assert not c.native.status()["native_limit_freshly_verified"]
         await c.native.read()
         assert c.native.last_verified_at != 0 and c.latest_native is previous
-        assert c.current_native_sample() is None
+        assert c.current_native_sample() is c.current_admission_sample() is None
 
         await healthy(c)
         assert c.current_native_sample() is c.latest_native and c.latest_native is not previous

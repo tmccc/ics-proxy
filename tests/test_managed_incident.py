@@ -817,6 +817,38 @@ def test_incident_keeps_independent_lifecycle_and_delivery(tmp_path, missing):
     assert start_report["waiting_for_evidence"] == (["cloud_delivery"] if delivery else [])
 
 
+# Exact Start and superseding Pause evidence must survive truncation of the surrounding timeline.
+def test_incident_keeps_exact_evidence_ahead_of_unrelated_pauses(tmp_path):
+    path = tmp_path / "journal.db"
+    events = tmp_path / "journal.start-events.jsonl"
+    run, request, ticket, pause = (uuid.uuid4().hex for _ in range(4))
+    shared = {"run": run, "at": 1}
+    start = shared | {"request": request, "ticket": ticket}
+    managed_proxy.event(events, start | {"sequence": 1, "event": "start_sent"})
+    managed_proxy.event(
+        events, shared | {"sequence": 2, "event": "pause_committed", "request": uuid.uuid4().hex, "ticket": pause}
+    )
+    managed_proxy.event(
+        events, start | {"sequence": 3, "event": "start_reply", "pause_ticket": pause, "reply": "accepted"}
+    )
+    for sequence in range(4, MAX_REPORT_EVENTS + 9):
+        managed_proxy.event(
+            events,
+            shared
+            | {
+                "sequence": sequence,
+                "event": "pause_committed",
+                "request": uuid.uuid4().hex,
+                "ticket": uuid.uuid4().hex,
+            },
+        )
+    report = incident_report(path, events)
+    excerpt = report["observations"]
+    assert len(excerpt) == MAX_REPORT_EVENTS
+    assert [row["sequence"] for row in excerpt[:3]] == [1, 2, 3]
+    assert excerpt[-1]["sequence"] == MAX_REPORT_EVENTS + 8
+
+
 # Intent: project only exact retained reply and lifecycle records, with a bounded and redacted event excerpt.
 # Why: saved cloud reply settlement, unknown cloud delivery and unrelated stored observations mean different things.
 def test_incident_binds_only_exact_bounded_records(tmp_path):

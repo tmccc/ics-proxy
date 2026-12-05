@@ -9,6 +9,14 @@
           "port": "Beheerpoort",
           "token": "Beheertoken"
         }
+      },
+      "reconfigure": {
+        "title": "Verbinding met de lokale laadpaalproxy bijwerken",
+        "description": "Voer de huidige beheerpoort en het beheertoken van de proxy in.",
+        "data": {
+          "port": "Beheerpoort",
+          "token": "Beheertoken"
+        }
       }
     },
     "error": {

@@ -699,6 +699,11 @@ async def test_real_tls_recovery_warns_on_later_absence_but_latches_changed_orig
                 }
                 rig.bench.history = [*fault.original, later]
                 assert (await healthy(controller))["charger_history_complete"]
+                # Complete live history can still disagree with a retained completion for the same session.
+                rig.bench.history[-1] = later | {"meterStop": later["meterStop"] + 100}
+                status = await healthy(controller)
+                assert not status["charger_latest_completion_known"]
+                assert status["last_session_energy_kwh"] is None
                 # A damaged new version under the same ID must not make an older session look latest.
                 rig.bench.history[-1] = later | {
                     "startTime": last["startTime"] - 10,
@@ -1085,6 +1090,18 @@ async def test_recover_unassigned_start_to_verified_pause(
             acknowledge_start_attempts(journal, fault.book, rig.spec, native)
         assert database(journal) == before
         journal.put("managed_control_fault", fault_record)
+        # A single candidate near the saved host failure is still ambiguous if another attempt could match after skew.
+        other = unassigned("other-attempt.json")
+        other["startTime"] = int(now) - 66
+        other["MeterValues"][0]["timestamp"] = other["startTime"]
+        rig.bench.history.append(other)
+        ambiguous = await rig.prepared.observer.observe_handover()
+        before = database(journal)
+        with pytest.raises(RecoveryRequiredError, match="does not match a reconciled scheduled start attempt"):
+            acknowledge_start_attempts(journal, fault.book, rig.spec, ambiguous)
+        assert database(journal) == before
+        assert len(inspect_start_attempts(journal, fault.book, rig.spec, ambiguous)["attempts"]) == 2
+        rig.bench.history.pop()
         journal.db.execute(
             "CREATE TEMP TRIGGER reject_recovery BEFORE INSERT ON meta WHEN NEW.key='native_start_attempt_recovery' "
             "BEGIN SELECT RAISE(ABORT,'failed receipt write'); END"

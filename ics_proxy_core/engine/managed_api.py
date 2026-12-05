@@ -153,7 +153,7 @@ class ManagementServer:
         )
         if pause_only and not pause:
             raise UnavailableError("management reservation accepts Pause only")
-        if pause:
+        if pause and (owner is None or hmac.compare_digest(owner, self._management_owner)):
             self.limit_requests(self.recent_pauses, REQUESTS_PER_SECOND)
         else:
             self.limit_ordinary(context.recent)

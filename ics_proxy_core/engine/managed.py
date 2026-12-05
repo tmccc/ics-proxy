@@ -94,6 +94,7 @@ class ManagedController:
         self.pause_task: asyncio.Task[Any] | None = None
         self._pause_generation = 0
         self.latest_native: HandoverEvidence | None = None
+        self.latest_native_sequence: int | None = None
         self.latest_native_lifecycle: tuple[int, int | None] | None = None
         self.latest_native_scope: ControlScope | None = None
         self.status_authority: AuthorityStamp | None = None
@@ -135,6 +136,13 @@ class ManagedController:
         ):
             return self.latest_native
         return None
+
+    # Positive admission cannot reuse an earlier idle sample after a newer independent audit.
+    def current_admission_sample(self) -> HandoverEvidence | None:
+        periodic = self.current_native_sample()
+        if periodic is None or self.latest_native_sequence == self.native.last_resolved_read:
+            return periodic
+        return self.native.current_idle_admission_sample()
 
     # Rebuild full ownership for result/publication checks without caching permission across an await.
     def authority(self) -> AuthorityStamp | None:
@@ -769,6 +777,7 @@ class ManagedController:
         self.history_omission_only = True
         self.native_unavailable = 0
         self.latest_native_lifecycle = self.session.journal.lifecycle_position()
+        self.latest_native_sequence = sequence
         self.latest_native_scope = connection
         self.latest_native = native
         if intent_changed:

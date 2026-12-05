@@ -583,6 +583,17 @@ def incident_report(journal: Path, event_path: Path) -> dict[str, Any]:
         or row["event"] == "process_started"
         and row["run"] in relevant_runs
     ]
+    if len(timeline) > MAX_REPORT_EVENTS:
+        # Retain exact Start and Pause evidence when incidental same-run observations fill the excerpt.
+        exact = [
+            row
+            for row in timeline
+            if row in wire or row["event"] == "pause_committed" and row["ticket"] in pause_tickets
+        ][-MAX_REPORT_EVENTS:]
+        remaining = MAX_REPORT_EVENTS - len(exact)
+        context = [row for row in timeline if row not in exact]
+        selected = exact + (context[-remaining:] if remaining else [])
+        timeline = [row for row in timeline if row in selected]
     if saved["intent"] is not None:
         saved["intent"]["pause_request"] = next(
             (
@@ -622,6 +633,6 @@ def incident_report(journal: Path, event_path: Path) -> dict[str, Any]:
         "journal": saved,
         "wire": {"request": request, "ticket": ticket, "send": transport, "observed_reply": reply},
         "waiting_for_evidence": waiting if start.get("lifecycle", UNKNOWN) != UNKNOWN or pending else None,
-        "observations": timeline[-MAX_REPORT_EVENTS:],
+        "observations": timeline,
         "sampled_status": sampled_status(journal.with_suffix(".status.json")),
     }

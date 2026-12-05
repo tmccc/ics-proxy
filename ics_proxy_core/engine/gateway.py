@@ -50,6 +50,7 @@ from .managed_stop_delivery import approved_stop_metadata, record_stop_ack, reje
 from .observation_receipts import ObservationReceipts
 from .plans import PlanBook
 from .policy import DeniedError, Policy, integer, number
+from .recovery_contracts import ALLOW, GateDecision, NotSent, Pending, Prerequisite
 from .rpc import InboundCache, Peer, RegistrationDeferredError, Sender, UnavailableError, profile_status, reply_as
 from .schedule_clock import ChargerReplyClock
 from .security import SecurityError
@@ -875,7 +876,7 @@ class Gateway:
 
     # Lookup is case-insensitive while journal facts and outbound OCPP preserve their original tag text.
     def _local_tag(self, tag: str) -> bool:
-        return any(tag.casefold() == approved.casefold() for approved in self.policy.allowed_tags)
+        return self.policy.is_local_tag(tag)
 
     # A real vendor Start grant remains exact; a saved-plan tag on its own cannot race the owner's occurrence.
     def local_schedule_blocks(self, tag: str, occurred: float | None = None) -> bool:
@@ -1180,6 +1181,9 @@ class Gateway:
                 self._require_epoch("charger", charger_epoch)
                 if supervised and not control_scope_matches(self, connection):
                     raise UnavailableError("cloud command belongs to a retired charger Boot")
+                if write and not supervised and action != "RemoteStopTransaction":
+                    if charger_scope != current_control_scope(self):
+                        raise UnavailableError("cloud write crossed a charger Boot")
                 if positive and not self.vendor_connection_current():
                     raise UnavailableError("cloud command belongs to a retired vendor connection")
                 if positive and (
@@ -1549,12 +1553,21 @@ class Gateway:
             raise RegistrationDeferredError(float(self.vendor_interval))
         self._vendor_ready = True
 
-    # OCPP heartbeat is independent of charger traffic and even an ambiguous retained transaction.
-    async def heartbeat(self) -> None:
+    # OCPP heartbeat requires current charger presence but is independent of delivery quarantine.
+    async def heartbeat(self, *, can_send: Callable[[], bool]) -> bool:
         epoch = self._vendor_epoch
-        await self._ensure_vendor_boot()
-        answer = await self.vendor.call("Heartbeat", {}, priority=5, check=lambda: self._require_epoch("vendor", epoch))
-        self.decide(lambda: self._accept_heartbeat(epoch, answer))
+
+        def check() -> GateDecision:
+            self._require_epoch("vendor", epoch)
+            if not self._vendor_ready or not can_send():
+                return Pending(Prerequisite.CLOUD, "vendor heartbeat awaits current charger Boot")
+            return ALLOW
+
+        result = await self.vendor.call_result("Heartbeat", {}, priority=5, check=check)
+        if isinstance(result, NotSent):
+            return False
+        self.decide(lambda: self._accept_heartbeat(epoch, result.frame))
+        return True
 
     # A heartbeat response applies only to the vendor generation that requested it.
     def _accept_heartbeat(self, epoch: int, answer: Frame) -> None:

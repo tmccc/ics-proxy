@@ -5,7 +5,9 @@ import json
 
 import pytest
 
+from ics_proxy_core.engine.events import validate_observation
 from ics_proxy_core.engine.managed import ManagedController
+from ics_proxy_core.engine.policy import DeniedError
 from ics_proxy_core.engine.store import Journal
 from ics_proxy_core.frames import build_call_error
 from tests.managed_rig import healthy, introduced, managed_bench, managed_session
@@ -67,6 +69,36 @@ REPORTS = [
     ("FirmwareStatusNotification", {"status": "Downloaded"}),
     ("DiagnosticsStatusNotification", {"status": "Uploaded"}),
 ]
+
+
+@pytest.mark.parametrize(
+    ("action", "payload"),
+    [
+        ("StatusNotification", {"connectorId": 1, "status": "Faulted", "errorCode": "Unsupported"}),
+        ("FirmwareStatusNotification", {"status": "Unsupported"}),
+        ("DiagnosticsStatusNotification", {"status": "Unsupported"}),
+        (
+            "MeterValues",
+            {
+                "connectorId": 1,
+                "meterValue": [
+                    {
+                        "timestamp": START["timestamp"],
+                        "sampledValue": [{"value": "00AA", "format": "SignedData", "phase": "Unsupported"}],
+                    }
+                ],
+            },
+        ),
+    ],
+)
+def test_malformed_observation_metadata_is_rejected_at_intake(tmp_path, action, payload):
+    journal = Journal(tmp_path / "observation.db", "OFFLINE001")
+    try:
+        with pytest.raises(DeniedError):
+            validate_observation(action, payload, journal, check_history=False)
+        validate_observation(action, payload, journal, check_protocol_choices=False)
+    finally:
+        journal.close()
 
 
 # Intent: rejected routine messages retire audibly and do not poison later real Start and Stop delivery.

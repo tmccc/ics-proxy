@@ -53,17 +53,22 @@ _OPEN_REPLY = (
     "SELECT 1 FROM json_each(managed_requests.result,'$._session_stop.owner_wire_attempts') a "
     "WHERE a.value=json_extract(windows.value,'$[1]')))))"
 )
-_OWNER_REJECTIONS = (
-    "SELECT request,local,wire FROM owner_command_wires WHERE action='RemoteStopTransaction' AND reply='Rejected'"
-)
+_OWNER_STOPS = "SELECT request,local,wire,reply FROM owner_command_wires WHERE action='RemoteStopTransaction'"
 _VENDOR_STOP_SCOPE = (
     "SELECT v.mutation,v.local FROM vendor_command_scope v JOIN mutations m ON m.token=v.mutation "
     "WHERE m.origin='vendor' AND m.action='RemoteStopTransaction'"
 )
 _VENDOR_REJECTIONS = f"{_VENDOR_STOP_SCOPE} AND v.wire_result='Rejected'"
 _EFFECTIVE_REJECTIONS = (
-    f"WITH owner_rejections(request,local,wire) AS ({_OWNER_REJECTIONS} UNION ALL "
-    "SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each(?)), "
+    "WITH buffered_owner(request,ticket,boot,local,wire,reply) AS ("
+    "SELECT json_extract(value,'$.request'),json_extract(value,'$.ticket'),json_extract(value,'$.boot'),"
+    "json_extract(value,'$.local'),json_extract(value,'$.wire'),json_extract(value,'$.reply') FROM json_each(?)), "
+    "owner_stops(request,local,wire,reply) AS ("
+    "SELECT w.request,w.local,w.wire,COALESCE(w.reply,b.reply) FROM owner_command_wires w "
+    "LEFT JOIN buffered_owner b ON b.wire=w.wire AND b.request IS w.request AND b.ticket=w.ticket "
+    "AND b.boot IS w.boot AND b.local=w.local WHERE w.action='RemoteStopTransaction' UNION ALL "
+    "SELECT b.request,b.local,b.wire,b.reply FROM buffered_owner b "
+    "WHERE NOT EXISTS (SELECT 1 FROM owner_command_wires w WHERE w.wire=b.wire)), "
     f"vendor_rejections(mutation,local) AS ({_VENDOR_REJECTIONS} UNION ALL {_VENDOR_STOP_SCOPE} "
     "AND EXISTS (SELECT 1 FROM json_each(?) WHERE json_extract(value,'$[0]')=v.mutation "
     "AND json_extract(value,'$[1]')=v.wire_request)) "
@@ -246,17 +251,20 @@ class StopRejections:
 
     prefix: str = ""
     bindings: tuple[str, ...] = ()
-    owner: str = f"({_OWNER_REJECTIONS})"
+    owner: str = f"({_OWNER_STOPS})"
     vendor: str = f"({_VENDOR_REJECTIONS})"
     incomplete_through: int = 0
 
-    # A refusal must name both the request and the exact session that the request could stop.
+    # A logical refusal requires at least one exact wire, all of whose replies must be definite rejections.
     def owner_refusal(self, request: str, local: str) -> str:
-        return f"EXISTS (SELECT 1 FROM {self.owner} w WHERE w.request={request} AND w.local={local})"
+        return (
+            f"EXISTS (SELECT 1 FROM {self.owner} w WHERE w.request={request} AND w.local={local} "
+            "GROUP BY w.request,w.local HAVING COUNT(*)=SUM(w.reply IS 'Rejected'))"
+        )
 
     # An owner Stop can have multiple charger calls under the same request.
     def owner_wire_refusal(self, wire: str, local: str) -> str:
-        return f"EXISTS (SELECT 1 FROM {self.owner} w WHERE w.wire={wire} AND w.local={local})"
+        return f"EXISTS (SELECT 1 FROM {self.owner} w WHERE w.wire={wire} AND w.local={local} AND w.reply='Rejected')"
 
     # A vendor refusal belongs to the recorded mutation and its translated local session.
     def vendor_refusal(self, mutation: str, local: str) -> str:
@@ -338,7 +346,7 @@ def stop_completion_fields(
 
 # Use retained replies until their original wire rows are available to the same selector.
 def stop_rejections(journal: Journal) -> StopRejections:
-    owner, vendor = journal.outcomes.buffered_stop_rejections()
+    owner, vendor = journal.outcomes.buffered_stop_evidence()
     incomplete_through = journal.outcomes.stop_evidence_incomplete_through
     if not owner and not vendor:
         if incomplete_through == 0:
@@ -346,8 +354,8 @@ def stop_rejections(journal: Journal) -> StopRejections:
         return StopRejections(incomplete_through=incomplete_through)
     return StopRejections(
         _EFFECTIVE_REJECTIONS,
-        (encoded(owner), encoded(vendor)),
-        "owner_rejections",
+        (encoded([asdict(wire) for wire in owner]), encoded(vendor)),
+        "owner_stops",
         "vendor_rejections",
         incomplete_through,
     )

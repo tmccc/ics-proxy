@@ -12,6 +12,7 @@ import os
 import signal
 import socket
 import sqlite3
+import stat
 import sys
 import time
 from functools import partial
@@ -59,13 +60,26 @@ def check_spec_path(config: TrialConfig, path: Path) -> None:
         raise SecurityError("managed specification must not alias service outputs")
 
 
+def _open_event_file(path: Path) -> tuple[int, int]:
+    descriptor = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("event output must be a regular file without hard links")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor, info.st_size
+
+
 # Keep bounded durable fault/state transitions beside the journal without storing private native bodies in logs.
 def event(path: Path, value: dict[str, Any], *, maximum: int = 2 * 1024 * 1024) -> None:
-    if path.exists() and path.stat().st_size > maximum:
+    descriptor, size = _open_event_file(path)
+    if size > maximum:
+        os.close(descriptor)
         path.replace(path.with_suffix(path.suffix + ".1"))
-    descriptor = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        descriptor, size = _open_event_file(path)
     with os.fdopen(descriptor, "a") as stream:
-        size = os.fstat(descriptor).st_size
         # Mark an incomplete last line invalid before appending fresh evidence.
         separator = "!\n" if size and os.pread(descriptor, 1, size - 1) != b"\n" else ""
         stream.write(separator + json.dumps(value, sort_keys=True) + "\n")

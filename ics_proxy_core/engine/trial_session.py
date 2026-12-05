@@ -41,6 +41,7 @@ from .security import SecurityError, StaleEvidenceError
 from .station import StationChoice, StationDiscovery
 from .stop_settlement import settle_saved_stop_rejections
 from .store import Journal, RecoveryRequiredError, encoded, fingerprint
+from .trial_bootstrap import require_trial_bootstrap
 from .trial_config import PreparedTLS, TrialConfig, prepare_tls, private_json
 from .trial_evidence import NativeObserver
 from .trial_handover_evidence import HandoverEvidence, ObserveHandover
@@ -162,12 +163,15 @@ def require_supported_installation(
     db: sqlite3.Connection, spec: NativeBoundedSpec, *, allow_local_start: bool | None = None
 ) -> None:
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone():
+        if allow_local_start is not None:
+            require_trial_bootstrap(db, baseline_missing=True, phase_missing=True)
         return
     metadata = {
         key: json.loads(value)
         for key, value in db.execute(
             "SELECT key,value FROM meta WHERE key IN "
-            "('connected_handover','native_bounded_handover','trial_phase','managed_mode')"
+            "('connected_handover','native_bounded_handover','trial_phase','trial_baseline','managed_mode',"
+            "'managed_control_intent','managed_current_capability','native_history_policy')"
         )
     }
     retired = metadata.get("connected_handover")
@@ -179,17 +183,29 @@ def require_supported_installation(
     if native and (not isinstance(native, dict) or native.get("spec") != spec.value()):
         raise SecurityError("native bounded specification changed across process replacement")
     managed = metadata.get("managed_mode")
-    if (
-        allow_local_start is not None
-        and managed is not None
-        and (
+    if allow_local_start is not None:
+        # A surviving managed journal cannot revert to ordinary commissioning if its mode row is lost.
+        if managed is None and (
+            {"managed_mode", "managed_control_intent", "managed_current_capability", "native_history_policy"}
+            & metadata.keys()
+            or db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name IN ('managed_requests','managed_current_requests')"
+            ).fetchone()
+        ):
+            raise SecurityError("managed journal requires its saved local Start restriction and exact specification")
+        if managed is not None and (
             allow_local_start
             or not isinstance(managed, dict)
             or managed.get("local_start") is not False
             or managed != managed_service_mode(spec)
+        ):
+            raise SecurityError("managed journal requires its saved local Start restriction and exact specification")
+        require_trial_bootstrap(
+            db,
+            baseline_missing=metadata.get("trial_baseline") is None,
+            phase_missing=metadata.get("trial_phase") is None,
         )
-    ):
-        raise SecurityError("managed journal requires its saved local Start restriction and exact specification")
 
 
 # Check the exact installation under the journal lock before any normalisation, including in offline tools.
@@ -631,6 +647,9 @@ class TrialSession:
         if self._closing_task is None:
             self.closing = True
             self._closing_task = asyncio.create_task(self._close_owned())
+        elif self._closing_task.done() and not self.closed:
+            # A previous retirement deadline left the journal with its current owner. Retry cleanup only.
+            self._closing_task = asyncio.create_task(self._finish_close(verified=False, uncertain=True))
         await join_retirement(self._closing_task)
 
     # A single owned close retires every journal user before closing SQLite, including under repeated cancellation.
@@ -660,27 +679,32 @@ class TrialSession:
                         # Failed state storage cannot skip socket retirement or falsely establish a successful Stop.
                         uncertain = True
         finally:
-            try:
-                await self.runtime.close()
-            finally:
-                try:
-                    self.gateway.decide(self._settle_shutdown_receipts, priority=CommandPriority.SHUTDOWN)
-                    self.final_status = await self.command({"command": "status"})
-                    self.final_status.update(
-                        running=False,
-                        shutdown_attempt_uncertain=not verified,
-                        shutdown_uncertain=uncertain or bool(self.journal.get("trial_shutdown_uncertain")),
-                    )
-                except Exception:
-                    # Status must remain printable even if the private database became unavailable during shutdown.
-                    self.final_status = {
-                        "running": False,
-                        "phase": "unavailable",
-                        "shutdown_uncertain": True,
-                        "shutdown_attempt_uncertain": True,
-                    }
-                self.journal.close()
-                self.closed = True
+            await self._finish_close(verified=verified, uncertain=uncertain)
+
+    async def _finish_close(self, *, verified: bool, uncertain: bool) -> None:
+        # A failed runtime retirement can still have journal users. Keep the database and owner lock until a
+        # complete retirement succeeds, and make status printable even if SQLite is no longer available.
+        self.final_status = {
+            "running": False,
+            "phase": "unavailable",
+            "shutdown_uncertain": True,
+            "shutdown_attempt_uncertain": True,
+        }
+        await self.runtime.close()
+        try:
+            self.gateway.decide(self._settle_shutdown_receipts, priority=CommandPriority.SHUTDOWN)
+            status = await self.command({"command": "status"})
+            status.update(
+                running=False,
+                shutdown_attempt_uncertain=not verified,
+                shutdown_uncertain=uncertain or bool(self.journal.get("trial_shutdown_uncertain")),
+            )
+            self.final_status = status
+        except Exception:
+            pass  # Retain the conservative status when final bookkeeping cannot finish.
+        finally:
+            self.journal.close()
+            self.closed = True
 
     # Route final Stop through the owner while the charger receiver can still report closure.
     async def _request_shutdown_stop(self, attempt: str, local: int | None) -> None:

@@ -2,6 +2,7 @@
 
 import copy
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -270,6 +271,25 @@ async def test_unsupported_diagnostic_details_are_honestly_unavailable(actual_ha
     assert "unavailable" in explanation({"diagnostics": value, "healthy": True}, fresh=True, native_fresh=True)
 
 
+# A failed optional diagnostic query must leave the primary fault visible in the HA entity and notice.
+async def test_primary_fault_explains_problem_without_optional_details(actual_hass, peer):
+    peer["state"].update(
+        healthy=False,
+        state="attention",
+        fault="measured_output_limit_exceeded",
+        diagnostics={"schema_version": 1, "available": False},
+    )
+    entry = await setup(actual_hass, peer)
+    coordinator = entry.runtime_data
+    entity = actual_hass.states.get("sensor.ics_proxy_control_mode")
+    assert "validated measurements exceeded" in entity.attributes["diagnostic_summary"]
+    coordinator.problem_since -= 61
+    coordinator.update_notification(False)
+    await actual_hass.async_block_till_done()
+    assert coordinator.notified
+    assert "validated measurements exceeded" in coordinator.notice.detail
+
+
 # Intent: hostile nested strings, nonfinite numbers and oversized lists cannot bypass reconstruction or size bounds.
 # Why: support downloads must be useful even when optional peer data is malformed and must remain safe to share.
 async def test_diagnostic_allowlist_reconstructs_nested_data_and_bounds_arrays(actual_hass):
@@ -452,3 +472,25 @@ def test_client_diagnostics_keeps_the_release_candidate_version(tmp_path, monkey
     monkeypatch.setattr(diagnostics, "__file__", str(tmp_path / "diagnostics.py"))
     (tmp_path / "manifest.json").write_text('{"version": "1.8.0-rc2"}')
     assert diagnostics.client_build_info() == {"version": "1.8.0-rc2", "build": None, "source_sha256": None}
+
+
+# Package files can change in place while the deployment directory itself stays intact.
+def test_client_diagnostics_refuses_build_changed_during_read(tmp_path, monkeypatch):
+    from custom_components.ics_proxy import diagnostics
+
+    monkeypatch.setattr(diagnostics, "__file__", str(tmp_path / "diagnostics.py"))
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text('{"version": "1.8.0-rc2"}')
+    (tmp_path / "entry.py").write_text("BUILD = 'original'\n")
+    read = Path.read_bytes
+
+    def install_during_read(path):
+        data = read(path)
+        if path.name == "entry.py":
+            manifest.write_text('{"version": "1.8.0-rc3"}')
+        return data
+
+    with monkeypatch.context() as installation:
+        installation.setattr(Path, "read_bytes", install_during_read)
+        assert diagnostics.client_build_info() == {"version": None, "build": None, "source_sha256": None}
+    assert diagnostics.client_build_info()["version"] == "1.8.0-rc3"

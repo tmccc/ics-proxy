@@ -24,16 +24,19 @@ pytestmark = pytest.mark.asyncio
 
 
 # Count complete native HTTP request sequences independently of the engine's tasks and cached readings.
-async def complete_native_audits(peer, mark, minimum=3):
+async def complete_native_audits(peer, mark, minimum=3, *, open_session=False):
+    expected = ["getConfig", *(["statistics"] * 7), "getTransaction", "getConfig"]
+    if open_session:
+        expected.append("statistics")
     await until(
         lambda: (
             peer.requests[mark:].count("getTransaction") >= minimum
             and peer.requests[mark:].count("getConfig") >= 2 * minimum
+            and len(peer.requests) >= mark + len(expected) * minimum
         ),
         timeout=3,
     )
-    expected = ["getConfig", *(["statistics"] * 7), "getTransaction", "getConfig"]
-    assert peer.requests[mark : mark + 10 * minimum] == expected * minimum
+    assert peer.requests[mark : mark + len(expected) * minimum] == expected * minimum
     # The following audit cannot start until the preceding final HTTP response was fully validated.
     assert peer.requests[mark:].count("getTransaction") >= minimum
 
@@ -173,7 +176,7 @@ async def test_reconnect_native_session_wait_retains_same_boot_and_unknown_sessi
             async with rig.charger(b.session) as charger:
                 assert (await rig.bench.call(charger, uuid.uuid4().hex, "BootNotification", BOOT))[0] == 3
                 epoch, boot = g._charger_epoch, g.boot_observation
-                await complete_native_audits(rig.peer, mark)
+                await complete_native_audits(rig.peer, mark, open_session=True)
                 assert rig.bench.firmware.active == 9000011 and rig.bench.firmware.current == 0
                 assert c.native.introduced_epoch != epoch and not g.controls.ready
                 assert j.get("managed_control_fault") is None

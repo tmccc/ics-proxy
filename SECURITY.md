@@ -10,5 +10,6 @@ on a trusted, isolated local network segment.
 
 The separate OCPP connections from the charger to the proxy and from the proxy to the vendor use TLS. With
 `incoming_auth: none`, the charger listener relies on the configured source address and WebSocket path for
-admission. With `incoming_auth: basic`, it also checks the charger’s Basic credential. Keep access to the listener
-limited to the charger’s network. The management WebSocket uses loopback and a separate token.
+admission. With `incoming_auth: basic`, it also checks the charger’s Basic credential. The listener performs these
+checks after TLS, so limit TCP access to the configured charger address with the host or network firewall. The
+management WebSocket uses loopback and a separate token.

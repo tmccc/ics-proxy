@@ -317,7 +317,16 @@ def explanation(data: dict[str, Any], *, fresh: bool, native_fresh: bool) -> str
     if not fresh:
         return "Proxy status is unavailable or stale; retained diagnostic details are last known."
     detail = diagnostics(data.get("diagnostics"))
+    primary_fault = label(data.get("fault"), FAULTS)
+    reported_health = data.get("health_blockers")
+    health = (
+        [item for item in reported_health[:20] if label(item, REASONS)] if isinstance(reported_health, list) else []
+    )
     if not detail["available"]:
+        if primary_fault:
+            return FAULTS[primary_fault]
+        if health:
+            return REASONS[health[0]]
         return "Detailed diagnostic evidence is unavailable."
     if detail["recovery"] == "strict_refusal":
         return REASONS["strict_native_refusal"]
@@ -328,17 +337,12 @@ def explanation(data: dict[str, Any], *, fresh: bool, native_fresh: bool) -> str
         return REASONS["native_repair_publication_pending"]
     if detail["recovery"] == "audit_outcome_unknown":
         return REASONS["native_audit_outcome_unknown"]
-    health = data.get("health_blockers")
-    blockers = detail["blockers"] + (
-        [item for item in health[:20] if label(item, REASONS)] if isinstance(health, list) else []
-    )
+    blockers = detail["blockers"] + health
     if "delivery_storage_pending" in blockers:
         return REASONS["delivery_storage_pending"]
-    fault = detail["original_fault"]["code"]
+    fault = detail["original_fault"]["code"] or detail["current_fault"] or primary_fault
     if fault:
         return FAULTS[fault]
-    if detail["current_fault"]:
-        return FAULTS[detail["current_fault"]]
     authorization = label(data.get("start_authorization"), START_AUTHORIZATION)
     if authorization == "expired_cloud_unavailable" and native_fresh and set(blockers) == {"cloud_disconnected"}:
         return START_AUTHORIZATION[authorization]

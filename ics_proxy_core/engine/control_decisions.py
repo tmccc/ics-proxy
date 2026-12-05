@@ -736,7 +736,7 @@ class ControlDecisions:
             return previous
         intent = c.requests.intent()
         g = c.session.gateway
-        connection, native = current_control_scope(g), c.current_native_sample()
+        connection, native = current_control_scope(g), c.current_admission_sample()
         if (
             connection is None
             or intent.revision != revision
@@ -1369,7 +1369,7 @@ class ControlDecisions:
         previous = c.requests.existing(identifier, action, revision)
         if previous is not None:
             return previous
-        native = c.current_native_sample()
+        native = c.current_admission_sample()
         if (
             revision != c.requests.intent().revision
             or native is None
@@ -1776,6 +1776,13 @@ class ControlDecisions:
 
         c.commands.decide(settle, priority=CommandPriority.RESTRICT)
 
+    # Native Stop recovery uses whole Wh. Preserve exact retries of previously accepted reports.
+    @staticmethod
+    def _require_start_meter(payload: dict[str, Any], *, replay: bool = False) -> None:
+        meter_start = number(payload.get("meterStart"), 1e12)
+        if not replay and not meter_start.is_integer():
+            raise DeniedError("Start meter must be a whole number of watt-hours")
+
     # Hold, authorize and fence a reported Start before committing its real lifecycle.
     async def reported_start(
         self, gateway: Gateway, receipt: str, payload: dict[str, Any], epoch: int, boot: str | None, occurred: datetime
@@ -1809,6 +1816,7 @@ class ControlDecisions:
         check()
         if gateway.journal.known_start(payload):
             return await gateway.decide_report(lambda: commit(None, None))
+        self._require_start_meter(payload)
         tag = payload.get("idTag")
         if isinstance(tag, str) and (
             gateway.policy.is_owner_start_tag(tag) or self.journal.starts.pending_owner_tag(tag)
@@ -1887,11 +1895,11 @@ class ControlDecisions:
         native_report: NativeStartReport | None,
     ) -> dict[str, Any]:
         integer(payload.get("connectorId"), 1, 1)
-        number(payload.get("meterStart"), 1e12)
         tag = payload.get("idTag")
         if not isinstance(tag, str):
             raise DeniedError("a reported start requires a tag")
         known = gateway.journal.known_start(payload)
+        self._require_start_meter(payload, replay=known)
         owner_seconds = None
         if not known and (gateway.policy.is_owner_start_tag(tag) or self.journal.starts.pending_owner_tag(tag)):
             owner_seconds = self._owner_report_seconds(gateway, tag)
@@ -2166,7 +2174,7 @@ class ControlDecisions:
         if gateway._tag_info(tag)["status"] == "Accepted":
             return
         integer(payload.get("connectorId"), 1, 1)
-        number(payload.get("meterStart"), 1e12)
+        self._require_start_meter(payload)
         ticket = gateway.journal.get("control", {}).get("ticket")
 
         # Work from a retired plug connection or superseded owner operation cannot renew current authority.

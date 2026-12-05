@@ -9,6 +9,14 @@
           "port": "Management port",
           "token": "Management token"
         }
+      },
+      "reconfigure": {
+        "title": "Update the local charger proxy connection",
+        "description": "Enter the proxy’s current management port and token.",
+        "data": {
+          "port": "Management port",
+          "token": "Management token"
+        }
       }
     },
     "error": {

@@ -213,6 +213,7 @@ async def test_management_connections_leave_pause_available(tmp_path, tls, unuse
                     refused_id = uuid.uuid4().hex
                     owner = status["management_owner"]
                     other_owner = ("1" if owner[0] != "1" else "2") + owner[1:]
+                    pause_budget_before = len(api.recent_pauses)
                     refused = await call(
                         dashboard,
                         "pause",
@@ -222,6 +223,7 @@ async def test_management_connections_leave_pause_available(tmp_path, tls, unuse
                     )
                     assert refused == {"id": refused_id, "ok": False, "error": "not_ready"}
                     assert c.requests.receipt(refused_id)["state"] == "not_found"
+                    assert len(api.recent_pauses) == pause_budget_before
             owner_options = {**options, "subprotocols": ["ics-proxy.pause.v1", "ics-proxy.v1"]}
             if mode == "busy-with-extra-reader":
                 async with connect(url, **owner_options) as priority:

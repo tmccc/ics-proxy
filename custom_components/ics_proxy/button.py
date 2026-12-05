@@ -42,18 +42,7 @@ class ProxyButton(ProxyEntity, ButtonEntity):
     # Pause can use the last valid status because the proxy accepts a stale revision for this restrictive command.
     @property
     def available(self) -> bool:
-        data = self.coordinator.data or {}
-        if self.action == "pause":
-            return data.get("can_pause") is True
-        key = {"start": "can_start", "app_control": "can_return", "start_test": "can_start_test"}[self.action]
-        fresh = self.coordinator.fresh_local_healthy if self.action == "start" else self.coordinator.fresh_healthy
-        requested = data.get("requested_current_a", 6)
-        return (
-            super().available
-            and data.get(key) is True
-            and fresh
-            and (self.action != "start_test" or type(requested) is int and requested == 6)
-        )
+        return self.coordinator.control_available(self.action)
 
     # A normal Start names the selected resume limit, while the separate two-minute test stays fixed at six amps.
     @property

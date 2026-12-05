@@ -44,6 +44,37 @@ async def test_runtime_idle_heartbeats(
     await bench.close()
 
 
+# A failed repeat Boot withdraws presence without discarding the established vendor transport.
+async def test_runtime_withdraws_heartbeat_until_same_socket_boot_recovers(tmp_path, tls, admission):
+    bench = Bench(tmp_path / "journal.db", tls, admission)
+    try:
+        async with serve(
+            bench.vendor, "127.0.0.1", 0, ssl=bench.server_tls, subprotocols=["ocpp1.6"], logger=TRANSPORT_LOG
+        ) as cloud:
+            runtime = await bench.start(cloud.sockets[0].getsockname()[1])
+            async with bench.charger() as charger:
+                await bench.boot(charger)
+                await until(lambda: runtime.status.heartbeats >= 1)
+                bench.store.db.execute(
+                    "CREATE TRIGGER reject_boot BEFORE INSERT ON meta WHEN NEW.key='boot' "
+                    "BEGIN SELECT RAISE(ABORT,'synthetic Boot write failure'); END"
+                )
+                await charger.send(build_call("failed-boot", "BootNotification", BOOT))
+                assert decode(await charger.recv())[:2] == [4, "failed-boot"]
+                assert not runtime.vendor_registered and runtime.status.vendor_connected
+                heartbeats = len([f for f in bench.calls if f[0] == 2 and f[2] == "Heartbeat"])
+                await asyncio.sleep(bench.boot_interval + 0.15)
+                assert len([f for f in bench.calls if f[0] == 2 and f[2] == "Heartbeat"]) == heartbeats
+
+                bench.store.db.execute("DROP TRIGGER reject_boot")
+                await charger.send(build_call("recovered-boot", "BootNotification", BOOT))
+                assert decode(await charger.recv())[:2] == [3, "recovered-boot"]
+                await until(lambda: runtime.status.heartbeats > heartbeats)
+                assert runtime.vendor_registered and len(bench.connections) == 1
+    finally:
+        await bench.close()
+
+
 # Intent: the cloud stops seeing a connected virtual charger once its actual local socket disappears.
 # Why: an independent heartbeat task must not keep advertising stale charger availability indefinitely.
 async def test_runtime_charger_loss_retires_vendor_session(
