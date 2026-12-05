@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.3.0-rc10
+
+- Recover interrupted Return requests and preserve the next overnight schedule after a verified cutoff.
+- Require current charger Boot, session, and native evidence before granting Start or positive current.
+- Keep the journal and its owner lock intact through incomplete shutdown, and refuse unsafe commissioning or ambiguous history repair.
+- Preserve the exact command and session in incident reports, including when archived energy or Stop evidence is uncertain.
+- Keep Home Assistant controls bound to the current proxy owner and show known faults when live diagnostics are unavailable.
+- Verify the Python startup files used by pre-deployment checks and roll back interrupted Home Assistant installs.
+
 ## 0.3.0-rc9
 
 - Let a fresh session Stop reach a charger that is still drawing after an earlier Stop lost its reply or had no effect.
