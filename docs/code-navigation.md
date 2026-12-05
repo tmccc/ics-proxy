@@ -94,6 +94,11 @@ lost replies and overlapping Pause.
 4. `settle_release()` uses the attempt's actual send, reply, verification, and rollback evidence to decide
    whether to finish, wait, or record a fault. [Release policy](../ics_proxy_core/engine/recovery_policy.py)
 
+If a process exits with an uncertain local hold and the charger retains the recorded positive station profile,
+startup and Boot can reassert station zero after checking the commissioned binding and profile inventory.
+An untracked native session remains outside the journal. Further charging waits for independent lifecycle
+reconciliation. [Recovery decision](../ics_proxy_core/engine/recovery_control.py)
+
 Overlapping current recovery uses this release path to restore the previous ceiling. It saves the original
 receipt in the same decision turn that verifies the latest native observation, station ceiling, and lifecycle.
 

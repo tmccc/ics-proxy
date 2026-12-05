@@ -23,7 +23,7 @@ from .managed_intent import ControlIntent, automatic_pause_cause
 from .policy import DeniedError
 from .recovery_contracts import ALLOW, GateDecision, Pending, Prerequisite, require_allowed
 from .rpc import UnavailableError
-from .schedule_clock import host_clock_blocker, host_clock_epoch, host_clock_synchronized
+from .schedule_clock import host_boottime, host_clock_blocker, host_clock_epoch, host_clock_synchronized
 from .security import SecurityError
 from .session_closure import observe_closure
 from .start_handoff import ScheduledStop
@@ -125,10 +125,11 @@ class LocalSchedule:
 
         occurrence = current()
         deadline = self._elapsed_deadline(occurrence)
-        if deadline is None:
+        elapsed = host_boottime()
+        if deadline is None or elapsed is None:
             raise RecoveryRequiredError("charger cutoff has no comparable elapsed deadline")
         now = time.time()
-        remaining = deadline - time.monotonic()
+        remaining = deadline - elapsed
         # The charger accepts whole seconds. Leave a second for clock sampling differences at later guards.
         stop_at = floor(min(occurrence["window"]["ends_at"], now + remaining) - 1)
 
@@ -143,7 +144,8 @@ class LocalSchedule:
             ):
                 raise RecoveryRequiredError("charger cutoff lost its exact active session")
             now = time.time()
-            if not 0 < stop_at - now <= deadline - time.monotonic():
+            elapsed = host_boottime()
+            if elapsed is None or not 0 < stop_at - now <= deadline - elapsed:
                 raise ScheduleCutoffError("charger cutoff no longer fits the original deadline")
 
         guard()
@@ -267,7 +269,11 @@ class LocalSchedule:
     # Civil time cannot establish whether a scheduled window is due until the clock is trusted.
     def clock_blocker(self, intent: ControlIntent) -> ClockBlocker | None:
         if self.timezone is not None and self._outage_permission(intent):
-            return host_clock_blocker()
+            blocker = host_clock_blocker()
+            if blocker is not None:
+                return blocker
+            if host_boottime() is None:
+                return "clock_check_unavailable"
         return None
 
     # Admission is only from shared control or the exact clean automatic Pause caused by an outage.
@@ -333,7 +339,9 @@ class LocalSchedule:
             raise DeniedError("automatic overnight Start requires a configured time zone")
         if not host_clock_synchronized():
             raise DeniedError("the host clock is not synchronized for scheduled Start")
-        elapsed = time.monotonic()
+        elapsed = host_boottime()
+        if elapsed is None:
+            raise DeniedError("the suspend-aware host clock is unavailable for scheduled Start")
         now = time.time()
         if not window.starts_at <= now < window.ends_at:
             raise DeniedError("the scheduled Start window changed before admission")
@@ -630,8 +638,8 @@ class LocalSchedule:
         window = occurrence["window"]
         if self.expired_request != request and now < window["ends_at"]:
             deadline = self._elapsed_deadline(occurrence)
-            elapsed = time.monotonic()
-            if deadline is not None and elapsed < deadline:
+            elapsed = host_boottime()
+            if deadline is not None and elapsed is not None and elapsed < deadline:
                 if now >= window["starts_at"]:
                     return False
                 original_wall = window["ends_at"] - (deadline - elapsed)
@@ -649,13 +657,13 @@ class LocalSchedule:
         self._retain_cutoff(occurrence)
         return True
 
-    # A legacy occurrence or a different host clock epoch has no comparable elapsed deadline.
+    # Old monotonic deadlines and other host clock epochs cannot authorize a continuation.
     def _elapsed_deadline(self, occurrence: dict[str, Any]) -> float | None:
         if self.process_deadline is not None and self.process_deadline[0] == occurrence["request"]:
             return self.process_deadline[1]
         clock = occurrence.get("cutoff_clock")
         if isinstance(clock, dict) and self.clock_epoch is not None and clock.get("epoch") == self.clock_epoch:
-            deadline = clock.get("deadline")
+            deadline = clock.get("boottime_deadline")
             if type(deadline) is float and isfinite(deadline):
                 return deadline
         return None

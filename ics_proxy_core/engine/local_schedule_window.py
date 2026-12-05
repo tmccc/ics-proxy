@@ -55,10 +55,11 @@ class ScheduleWindow:
 
 @dataclass(frozen=True)
 class ScheduleCutoff:
-    """The original elapsed cutoff and the host clock epoch that can compare it."""
+    """The suspend-aware cutoff and the host clock epoch that can compare it."""
 
     epoch: str | None
-    deadline: float
+    # The distinct field also prevents an older reader from comparing this to CLOCK_MONOTONIC.
+    boottime_deadline: float
 
 
 # A forward clock change can skip midnight. The two fold projections bracket the start of the civil date.

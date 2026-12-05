@@ -90,6 +90,7 @@ class SchedulerClock:
     def __init__(self, now: float) -> None:
         self._now = now
         self.elapsed = 0.0
+        self.suspended = 0.0
         self.synchronized = True
 
     # Expose the existing scenario driver's calendar input.
@@ -106,6 +107,11 @@ class SchedulerClock:
     # A host clock correction changes calendar time without asserting any elapsed time.
     def step_wall(self, value: float) -> None:
         self._now = value
+
+    # Civil time and boottime progress during suspend, but the ordinary monotonic clock stops.
+    def suspend(self, seconds: float) -> None:
+        self.suspended += seconds
+        self._now += seconds
 
 
 class TimerBench:

@@ -142,8 +142,11 @@ The proxy holds charging at zero while it opens the session. It uses the exact c
 to arm a charger-side timer just before the schedule deadline. The timer uses whole seconds, with a short margin
 for clock sampling. The proxy can offer current after it records the timer acknowledgement. While connected, the
 proxy also requests zero and Stop at cutoff if the session is still open. The journal preserves the cutoff and
-session identity for recovery, and the proxy verifies closure separately from the charger’s reply. A replacement
-connection requests Stop for the exact session if the timer belongs to the previous connection.
+session identity for recovery, and the proxy verifies closure separately from the charger’s reply. The elapsed
+cutoff includes host suspend and stays bound to the same host boot and time namespace. If the saved elapsed clock
+cannot be compared, including after switching between builds that use different cutoff clocks, the proxy treats
+the cutoff as due. A replacement connection requests Stop for the exact session if the timer belongs to the
+previous connection.
 
 If an automatic Start from app or schedule control fails after the charger accepted it, the proxy can return to
 app or schedule control automatically. It verifies the rollback to zero and session closure, then waits for iCS

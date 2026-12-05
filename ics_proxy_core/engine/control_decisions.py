@@ -1391,7 +1391,7 @@ class ControlDecisions:
             raise DeniedError("a local schedule requires its bounded owner Start authorization")
         j.starts.admit(lease, action, startup, duration, schedule_cutoff=schedule_cutoff)
         if schedule_cutoff is not None and schedule_cutoff.epoch is None:
-            c.local_schedule.process_deadline = identifier, schedule_cutoff.deadline
+            c.local_schedule.process_deadline = identifier, schedule_cutoff.boottime_deadline
         charging._launch_start(lease)
         return c.requests.receipt(identifier)
 

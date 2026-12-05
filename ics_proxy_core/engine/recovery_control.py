@@ -79,6 +79,7 @@ class RecoveryControl:
     # Use the existing owner and journal for all recovery decisions.
     def __init__(self, owner: ControlDecisions) -> None:
         self.journal = owner.journal
+        self._startup_zero_scope: tuple[int, tuple[int, int | None], str] | None = None
 
     # Registration and a live cloud connection must refer to the current gateway.
     def cloud_ready(self, c: ManagedController) -> bool:
@@ -867,28 +868,38 @@ class RecoveryControl:
 
     # Establish startup's actual session and resources before publishing the restricted introduction.
     def accept_startup(self, session: TrialSession, native: HandoverEvidence, *, route: str = "trial") -> None:
-        if self.journal.get("trial_binding") is None:
-            session.native_bounded.require_known_session(native)
+        j, handover = self.journal, session.native_bounded
+        startup_zero_scope = None
+        if j.get("trial_binding") is None:
+            handover.require_known_session(native)
         else:
-            session.native_bounded.require_recovery_session(native)
+            # A cold replacement can find its recorded positive station limit still applied under an uncertain hold.
+            if any(
+                resource.key == f"profile:{HUB_PROFILE_ID}" and resource.canonical["limit"] > 0
+                for resource in native.physical.resources
+            ):
+                startup_zero_scope = self._untracked_hold_scope(handover, native)
+            if startup_zero_scope is None:
+                handover.require_recovery_session(native)
         session.book.owned_present(native.physical)
-        self.journal.control.hold(self.journal.get("control", {}))
-        if self.journal.get("trial_binding") is None:
-            session.native_bounded.spec.require_admission(native, self.journal.identity, route=route)
-            if self.journal.db.execute("SELECT 1 FROM trial_resources LIMIT 1").fetchone():
+        j.control.hold(j.get("control", {}))
+        if j.get("trial_binding") is None:
+            handover.spec.require_admission(native, j.identity, route=route)
+            if j.db.execute("SELECT 1 FROM trial_resources LIMIT 1").fetchone():
                 raise RecoveryRequiredError("unintroduced connected recovery cannot adopt existing resources")
-            self.journal.require_allocation()
-            self.journal.phase.activate()
-            self.journal.phase.begin_introduction()
+            j.require_allocation()
+            j.phase.activate()
+            j.phase.begin_introduction()
         else:
-            with self.journal.atomic():
+            with j.atomic():
                 self.recognize_owner_closure(
-                    session.native_bounded,
+                    handover,
                     native,
                     inventory_audited=True,
                     selected_current=session._commissioned_selection(),
                 )
-                self.journal.phase.recover()
+                j.phase.recover()
+        self._startup_zero_scope = startup_zero_scope
 
     # A fresh audit can recognize closure during introduction or under an existing hold for this session.
     def recognize_owner_closure(
@@ -1050,6 +1061,7 @@ class RecoveryControl:
         if (
             self.closed_session_stop_wait(native)
             or self.owner_closure_gap(handover, native)
+            or self._startup_zero_matches(handover, native)
             or j.get("managed_mode")
             and j.get("managed_control_intent", {}).get("mode") == "app"
             or handover.recovery_zero_only is not None
@@ -1173,6 +1185,32 @@ class RecoveryControl:
         # An earlier HTTP audit must finish its own initial claim; only its later failed restrictive RPC is resumable.
         handover.introduced_epoch, handover.introduced_revision = epoch, revision
 
+    # Carry only the startup finding to the actual Boot, even if the accepted zero has already reached the device.
+    def _startup_zero_matches(self, handover: NativeBoundedHandover, native: HandoverEvidence) -> bool:
+        scope = self._startup_zero_scope
+        return scope is not None and scope == self._untracked_hold_scope(handover, native)
+
+    # The surrounding startup and Boot decisions still audit the actual station profile against the journal.
+    def _untracked_hold_scope(
+        self, handover: NativeBoundedHandover, native: HandoverEvidence
+    ) -> tuple[int, tuple[int, int | None], str] | None:
+        j = self.journal
+        control = j.control.read()
+        identifier, ticket = native.physical.native_transaction_id, control.values.get("ticket")
+        if (
+            native.physical.transaction_open
+            and identifier is not None
+            and j.active() is None
+            and control.explicit_local_hold
+            and control.values.get("uncertain") is True
+            and isinstance(ticket, str)
+            and not control.values.get("start_pending")
+            and handover.commissioned_binding_matches(native)
+            and recorded_station_profile(j, handover.spec.digest, handover.spec.boot_digest)
+        ):
+            return identifier, j.lifecycle_position(), ticket
+        return None
+
     # A genuine Stop may have occurred while the process was absent; retain the ledger debt until its real replay.
     def require_recovery_session(self, handover: NativeBoundedHandover, native: HandoverEvidence) -> None:
         if native.physical.transaction_open:
@@ -1191,6 +1229,7 @@ class RecoveryControl:
                 handover.commissioned_binding_matches(native)
                 and self.closed_session_stop_wait(native)
                 or self.owner_closure_gap(handover, native)
+                or self._startup_zero_matches(handover, native)
             ):
                 return
             if (

@@ -11,7 +11,7 @@ import pytest
 
 from ics_proxy_core.engine.gateway import decode
 from ics_proxy_core.engine.managed import ManagedController
-from ics_proxy_core.engine.managed_intent import saved_pause_ack
+from ics_proxy_core.engine.managed_intent import saved_pause_ack, write_intent
 from ics_proxy_core.engine.managed_release_recovery import (
     ACK,
     PROOF,
@@ -25,6 +25,80 @@ from tests.handover_helpers import crash
 from tests.managed_rig import healthy, introduced, managed_session
 from tests.prototype_rig import BOOT
 from tests.tls_support import tls as tls
+
+
+# Replacement can lower the owned station limit after interrupted Return without taking over an unknown session.
+@pytest.mark.parametrize(
+    ("mode", "profile_acknowledged", "profile_matches"),
+    [("paused", False, True), ("app", True, True), ("paused", True, False)],
+    ids=["explicit-return", "automatic-release", "changed-profile"],
+)
+async def test_interrupted_return_reasserts_zero_with_untracked_native_session(
+    tmp_path, tls, unused_tcp_port, mode, profile_acknowledged, profile_matches
+):
+    async with release_bench(tmp_path, tls, unused_tcp_port, 32) as b:
+        c, session, rig = b.c, b.session, b.rig
+        c.command(uuid.uuid4().hex, "pause", c.requests.intent().revision)
+        await healthy(c)
+        assert rig.bench.firmware.effective_limit() == 0
+
+        # Retain the durable release claim and the independent station effect without publishing the handover.
+        j, selected = session.journal, c.current.selected()
+        if mode == "app":
+            write_intent(j, c.requests.intent(), "app")
+        j.control.claim(j.get("control"), uuid.uuid4().hex, True, False, selected)
+        profile = session.native_bounded.choice.payload(selected)
+        session.book.before_send("SetChargingProfile", profile)
+        result = rig.bench.firmware.answer("SetChargingProfile", profile)
+        assert result == {"status": "Accepted"}
+        if profile_acknowledged:
+            session.book.after_result("SetChargingProfile", profile, [3, "positive-profile", result])
+        await crash(session)
+        if not profile_matches:
+            changed = session.native_bounded.choice.payload(16)
+            assert rig.bench.firmware.answer("SetChargingProfile", changed) == {"status": "Accepted"}
+
+        external = 9000042
+        rig.bench.firmware.active = external
+        rig.bench.firmware.requested_current = 6
+        rig.bench.cp, rig.bench.connection = "C", "Charging"
+        rig.peer.permission_enabled, rig.peer.paused = True, False
+        assert rig.bench.firmware.current == 6
+        mark = len(rig.bench.device_calls)
+        replacement = managed_session(rig)
+        if not profile_matches:
+            with pytest.raises(SecurityError, match="owned_profile_changed"):
+                await replacement.start()
+            assert not replacement.started and len(rig.bench.device_calls) == mark
+            assert replacement.journal.active() is None
+            return
+        await replacement.start()
+        owner = ManagedController(replacement)
+        async with rig.charger(replacement) as charger:
+            await introduced(rig, replacement, charger, "interrupted-return-replacement")
+            assert rig.bench.firmware.effective_limit() == rig.bench.firmware.current == 0
+            assert replacement.journal.phase.read().held
+            for _ in range(5):
+                status = await owner.tick()
+                assert not status["owner_control_enabled"]
+                assert not status.get("can_start", False)
+                assert not replacement.journal.fault.latched()
+            assert rig.bench.firmware.active == external
+            assert replacement.journal.active() is None
+            assert replacement.journal.db.execute("SELECT COUNT(*) FROM transactions").fetchone()[0] == 0
+            calls = rig.bench.device_calls[mark:]
+            assert not any(frame[2] in ("RemoteStopTransaction", "RemoteStartTransaction") for frame in calls)
+            assert [
+                frame[3]["csChargingProfiles"]["chargingSchedule"]["chargingSchedulePeriod"][0]["limit"]
+                for frame in calls
+                if frame[2] == "SetChargingProfile"
+            ] == [0]
+            # Only a new independent observation closes the outstanding native lifecycle.
+            rig.bench.firmware.active = None
+            rig.bench.firmware.requested_current = 0
+            rig.bench.cp, rig.bench.connection = "B", "Plug"
+            status = await healthy(owner)
+            assert status["station_ceiling_a"] == (0 if mode == "paused" else selected)
 
 
 # Lose only one actual fake-device TLS reply, keeping firmware application and later rollback handling independent.

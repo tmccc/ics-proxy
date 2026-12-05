@@ -334,10 +334,53 @@ async def test_armed_owner_session_tolerates_small_midnight_rewind(tmp_path, tls
             assert bench.firmware.effective_limit() == 0 and stops(bench) == [{"transactionId": local}]
 
 
+# A host resume can leave both civil and ordinary monotonic time reading before the cutoff.
+async def test_overnight_cutoff_counts_suspend_despite_wall_rewind(tmp_path, tls, unused_tcp_port, monkeypatch):
+    async with overnight(tmp_path, tls, unused_tcp_port, monkeypatch, charger_cutoff=True) as (rig, clock):
+        async with connection(rig, "suspend-across-cutoff") as test:
+            c, j, bench = test.controller, test.session.journal, rig.bench
+            answer = bench.firmware.answer
+
+            def accept_cutoff(action, payload):
+                if action == "DataTransfer" and payload.get("messageId") == "delayStop":
+                    assert bench.firmware.effective_limit() == 0
+                    return {"status": "Accepted", "data": ""}
+                return answer(action, payload)
+
+            monkeypatch.setattr(bench.firmware, "answer", accept_cutoff)
+            local, _ = await begin(test, clock, charger_cutoff=True)
+            await c.charging.settle()
+            occurrence = j.get(LOCAL_SCHEDULE_OCCURRENCE)
+            assert c.local_schedule._current_charger_cutoff(occurrence)
+            assert bench.firmware.effective_limit() == 6 and not stops(bench)
+
+            # Only the host clocks advance. The simulated charger keeps drawing after its timer acknowledgement.
+            clock.suspend(6 * 3600 + 10)
+            clock.step_wall(MIDNIGHT + 5 * 3600)
+            clock.synchronized = False
+            await c.local_schedule.stop_if_due()
+
+            assert j.get(LOCAL_SCHEDULE_OCCURRENCE)["cutoff_reached"] is True
+            assert scheduled_cutoff_target(j) == local
+            assert bench.firmware.effective_limit() == 0
+            assert stops(bench) == [{"transactionId": local}]
+            assert len(starts(rig)) == 1
+
+
 # Intent: replacement keeps elapsed cutoff authority across a wall rewind and handles uncomparable clock records.
 # Why: a positive budget observed under a different or unknown host clock cannot keep the exact session open.
 @pytest.mark.parametrize(
-    "clock_epoch", ["same", "observed-wall", "observed-before-start", "changed", "unknown", "unavailable", "legacy"]
+    "clock_epoch",
+    [
+        "same",
+        "observed-wall",
+        "observed-before-start",
+        "changed",
+        "unknown",
+        "unavailable",
+        "legacy",
+        "legacy-monotonic",
+    ],
 )
 async def test_cutoff_retains_elapsed_deadline_across_replacement(
     tmp_path, tls, unused_tcp_port, monkeypatch, clock_epoch
@@ -351,6 +394,8 @@ async def test_cutoff_retains_elapsed_deadline_across_replacement(
             j = test.session.journal
             occurrence = j.get(LOCAL_SCHEDULE_OCCURRENCE)
             assert occurrence["cutoff_clock"]["epoch"] == first_clock
+            assert type(occurrence["cutoff_clock"]["boottime_deadline"]) is float
+            assert "deadline" not in occurrence["cutoff_clock"]
             assert occurrence.get("stop_revision") is None and not stops(bench)
             if clock_epoch == "same":
                 clock.now = MIDNIGHT + 6 * 3600
@@ -367,6 +412,12 @@ async def test_cutoff_retains_elapsed_deadline_across_replacement(
                 clock.now = MIDNIGHT + 60
                 if clock_epoch == "legacy":
                     del occurrence["cutoff_clock"]
+                    j.put(LOCAL_SCHEDULE_OCCURRENCE, occurrence)
+                elif clock_epoch == "legacy-monotonic":
+                    occurrence["cutoff_clock"] = {
+                        "epoch": first_clock,
+                        "deadline": time.monotonic() + 6 * 3600,
+                    }
                     j.put(LOCAL_SCHEDULE_OCCURRENCE, occurrence)
 
         if clock_epoch in ("changed", "unknown"):

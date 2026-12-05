@@ -71,10 +71,9 @@ async def status(test, predicate):
 # Control civil time, elapsed time and synchronization only in the schedule module.
 def simulate_schedule_clock(monkeypatch):
     clock = SchedulerClock(MIDNIGHT - 60)
-    monotonic = time.monotonic()
-    monkeypatch.setattr(
-        local_schedule, "time", SimpleNamespace(time=lambda: clock.now, monotonic=lambda: monotonic + clock.elapsed)
-    )
+    boottime = time.clock_gettime(time.CLOCK_BOOTTIME)
+    monkeypatch.setattr(local_schedule, "time", SimpleNamespace(time=lambda: clock.now))
+    monkeypatch.setattr(local_schedule, "host_boottime", lambda: boottime + clock.elapsed + clock.suspended)
     monkeypatch.setattr(schedule_clock, "_ntp_query", lambda: lambda: 0 if clock.synchronized else 5)
     return clock
 
@@ -349,6 +348,12 @@ async def test_offline_schedule_waits_for_host_clock_synchronization(tmp_path, t
                 assert j.get(LOCAL_SCHEDULE_OCCURRENCE) is None and not starts(rig)
 
             clock.synchronized = True
+            with monkeypatch.context() as missing_clock:
+                missing_clock.setattr(local_schedule, "host_boottime", lambda: None)
+                published = await c.tick()
+                assert refresh_for_read(c, published)["overnight_start_blocker"] == "clock_check_unavailable"
+                assert j.get(LOCAL_SCHEDULE_OCCURRENCE) is None and not starts(rig)
+
             assert "overnight_start_blocker" not in refresh_for_read(c, published)
             await status(test, lambda _: bool(starts(rig)))
             await c.charging.settle()
