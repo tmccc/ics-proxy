@@ -1,5 +1,6 @@
 """Recreate the audited journal layout from synthetic records and the real migration."""
 
+import json
 import sqlite3
 from contextlib import closing
 
@@ -7,7 +8,31 @@ AUDITED_SCHEMA = "0b08c43048c89c897d8224d2335e43294652dd9ba58fd940030a61437c776f
 OLD_SCHEDULE = ("d" * 32, 1_735_689_600)
 
 
-# Start before the vendor-ID migration and retain the retired tables from the audited installation.
+# Bind the historical layout to the bench's captured baseline before the first managed session opens it.
+def use_old_layout(monkeypatch, path):
+    from tests import charge_rig
+
+    seed_old_layout(path)
+    managed_session = charge_rig.managed_session
+
+    def initialize_legacy_session(rig):
+        assert rig.prepared.config.journal == path
+        metadata = {
+            "identity": rig.prepared.config.identity,
+            "trial_phase": "prepared",
+            "trial_baseline": rig.prepared.baseline.value(),
+        }
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+            db.executemany(
+                "INSERT INTO meta VALUES(?,?)", ((key, json.dumps(value)) for key, value in metadata.items())
+            )
+        return managed_session(rig)
+
+    monkeypatch.setattr(charge_rig, "managed_session", initialize_legacy_session)
+
+
+# Retain the vendor-ID constraint and retired tables from the audited installation until the real migration.
 def seed_old_layout(path):
     with closing(sqlite3.connect(path, isolation_level=None)) as db:
         db.executescript(

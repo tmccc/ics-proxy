@@ -14,7 +14,7 @@ from ics_proxy_core.engine.store import Journal, fingerprint
 from tests.process_helpers import process_rig
 from tests.prototype_rig import START
 from tests.tls_support import tls as tls
-from tests_installation.migrated_layout import seed_old_layout
+from tests_installation.migrated_layout import use_old_layout
 from tools import check_proxy_rollback as rollback
 from tools.check_proxy_rollback import RollbackRefusedError, check_rollback_backup, check_snapshot, stopped_journal
 
@@ -218,7 +218,7 @@ def retain_history(db, now):
 async def test_migrated_snapshot_requires_intact_history_and_later_pause(
     tmp_path, tls, unused_tcp_port_factory, monkeypatch
 ):
-    seed_old_layout(tmp_path / "state.db")
+    use_old_layout(monkeypatch, tmp_path / "state.db")
     port = unused_tcp_port_factory
     async with process_rig(tmp_path, tls, port(), port(), monkeypatch, timing="fast-poll") as proxy:
         await proxy.start()

@@ -26,7 +26,7 @@ from tests.prototype_rig import START
 from tests.runtime_rig import until
 from tests.test_proxy_rollback_history import retain_timed_start
 from tests.tls_support import tls as tls
-from tests_installation.migrated_layout import seed_old_layout
+from tests_installation.migrated_layout import use_old_layout
 from tools import reconcile_managed_debt as debt_tool
 from tools import reconcile_managed_delivery as delivery_tool
 from tools.rollback_recovery_state import recovery_history_settled
@@ -332,7 +332,7 @@ def queued_reports(snapshot):
 # Why: inserting rows directly could conceal a failure in the proxy's acceptance or saved ordering.
 @pytest.fixture
 async def backlog(tmp_path, tls, unused_tcp_port_factory, monkeypatch):
-    seed_old_layout(tmp_path / "state.db")
+    use_old_layout(monkeypatch, tmp_path / "state.db")
     port = unused_tcp_port_factory
     async with process_rig(
         tmp_path,

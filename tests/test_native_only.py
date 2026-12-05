@@ -7,6 +7,7 @@ import pytest
 
 from ics_proxy_core.engine.security import SecurityError
 from ics_proxy_core.engine.store import Journal, RecoveryRequiredError
+from ics_proxy_core.engine.trial_resources import ResourceBook
 from ics_proxy_core.engine.trial_session import TrialSession
 from tests.connected_rig import connected_bench
 from tests.runtime_rig import FAST
@@ -68,7 +69,7 @@ async def test_plain_journal_requires_its_original_recovery(tmp_path, tls, unuse
 async def test_prepared_journal_uses_fresh_native_admission(tmp_path, tls, unused_tcp_port):
     async with connected_bench(tmp_path, tls, unused_tcp_port) as rig:
         with closing(Journal(rig.prepared.config.journal, rig.prepared.config.identity)) as journal:
-            journal.put("trial_phase", "prepared")
+            ResourceBook(journal, rig.prepared.baseline)
         session = rig.session()
         assert session.journal.get("native_bounded_handover") is None
         await session.start()

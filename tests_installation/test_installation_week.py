@@ -11,7 +11,7 @@ from tests.model_tls_support import tls_for_case
 from tests.process_helpers import process_rig
 from tests.recovery_barriers import require_zero_held
 from tests_ha_proxy.conftest import actual_core, setup_proxy
-from tests_installation.migrated_layout import seed_old_layout, verify_layout
+from tests_installation.migrated_layout import use_old_layout, verify_layout
 from tests_installation.scheduled_week import ScheduledWeek, WeekPeer, press_button
 
 
@@ -111,7 +111,7 @@ async def rehearse_paused_backup(week, hass, journal, original, builds):
 async def test_week_on_migrated_installation(tmp_path, model_tls, unused_tcp_port_factory, monkeypatch, builds):
     current, previous, layout, previous_python = builds
     journal = tmp_path / "state.db"
-    seed_old_layout(journal)
+    use_old_layout(monkeypatch, journal)
     original = journal.stat()
     port = unused_tcp_port_factory
     async with (

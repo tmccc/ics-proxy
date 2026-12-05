@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -22,8 +23,18 @@ class Rig:
     """Synthetic peers observe the real engine and supply configurable results."""
 
     # Attach in-memory transports without mocking any gateway or journal behavior.
-    def __init__(self, path: Path, policy: Policy | None = None, attach: bool = True) -> None:
+    def __init__(
+        self,
+        path: Path,
+        policy: Policy | None = None,
+        attach: bool = True,
+        *,
+        prepare_journal: Callable[[], None] | None = None,
+    ) -> None:
         self.store = Journal(path, "OFFLINE001")
+        self.firmware = Firmware()
+        if prepare_journal is not None:
+            prepare_journal()
         self.gateway = Gateway(self.store, policy, timeout=0.08)
         self.charger_frames: list[list[Any]] = []
         self.vendor_frames: list[list[Any]] = []
@@ -33,7 +44,6 @@ class Rig:
         self.drop_charger = False
         self.crash_reply = False
         self.next_vendor = 9000
-        self.firmware = Firmware()
         if attach:
             self.gateway.attach_charger(self.charger_send)
 
