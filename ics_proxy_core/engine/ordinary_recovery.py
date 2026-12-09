@@ -6,18 +6,23 @@ import json
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
+from ..commands import remote_stop_transaction
 from .command_processor import CommandPriority
-from .managed_sources import ORDINARY_SOURCE
+from .control_state import ControlState
+from .managed_sources import ORDINARY_HOLD, ORDINARY_SOURCE
 from .native_bounded import NativeReadinessError
 from .recovery_contracts import AuthorityStamp, GateDecision, Pending, Prerequisite, require_allowed
-from .store import fingerprint
+from .rpc import UnavailableError
+from .store import RecoveryRequiredError, fingerprint
 
 if TYPE_CHECKING:
     from .managed import ManagedController
     from .trial_handover_evidence import HandoverEvidence
 
 SOURCE = ORDINARY_SOURCE
+UNPLUGGED_STOP_GRACE = 15
 
 
 @dataclass(frozen=True)
@@ -30,7 +35,7 @@ class OrdinaryCompletion:
 
 
 class OrdinaryRecovery:
-    """A station hold never creates a Start, guesses a Stop, or borrows another lifecycle's continuation receipt."""
+    """Recover station authority and close only an exact stale session under its own zero hold."""
 
     # The existing controller retains all native/resource/zero and outgoing ownership guards.
     def __init__(self, controller: ManagedController) -> None:
@@ -120,12 +125,83 @@ class OrdinaryRecovery:
             priority=CommandPriority.RESTRICT,
         )
 
-    # Fresh zero/source proof restores only the original intent and never emits a Start or Stop.
+    async def request_unplugged_stop(self, local: int | None) -> None:
+        """Allow a single exact Stop after the unplugged session's grace period."""
+        from .control_decisions import StopDecision
+
+        c, j, g = self.c, self.c.session.journal, self.c.session.gateway
+        hold = j.get(ORDINARY_HOLD, {})
+        observed_at = hold.get("at_epoch")
+        if (
+            local is None
+            or hold.get("closure_local") != local
+            or hold.get("reason") != "unplugged_session_pending"
+            or "closure_stop" in hold
+            or type(observed_at) not in (int, float)
+            or not time.time() - observed_at >= UNPLUGGED_STOP_GRACE
+        ):
+            return
+        authority = c.authority()
+        if authority is None or authority.ticket is None:
+            return
+
+        try:
+            await c.native.read(closing_local=local, stop_only=True)
+            sequence = c.native.last_resolved_read
+
+            def guard() -> None:
+                if (
+                    c.stopping
+                    or g.retiring()
+                    or j.fault.latched()
+                    or not self.ordinary()
+                    or not self.active()
+                    or j.phase.read().value != "recovering"
+                    or c.authority() != authority
+                    or j.get(ORDINARY_HOLD) != hold
+                    or j.active() != local
+                    or j.vendor_id(local) is None
+                    or self.start_digest(local) != hold.get("start")
+                    or not ControlState(j.get("control", {})).explicit_local_hold
+                    or c.native.last_resolved_read != sequence
+                    or not c.native.stop_zero_verified(local)
+                ):
+                    raise RecoveryRequiredError("unplugged Stop awaits its current exact station-zero hold")
+                c.native.spec.require_boot(j.get("boot"))
+
+            boot, ticket = authority.scope.boot, uuid4().hex
+
+            def dispatch(_action: str) -> None:
+                decision, _ = g.controls.decisions.session_stop_decision(local, boot, c.native)
+                if decision is StopDecision.CLOSED:
+                    raise RecoveryRequiredError("unplugged Stop has already closed")
+                # Save possible dispatch or the exact predecessor decision before any send.
+                with j.atomic():
+                    j.put(
+                        ORDINARY_HOLD,
+                        {**hold, "closure_stop": {"ticket": ticket, "boot": boot, "decision": decision.value}},
+                    )
+                if decision is not StopDecision.SEND:
+                    raise RecoveryRequiredError("unplugged Stop awaits the preceding exact Stop")
+
+            async with g.charger.sequence(
+                0,
+                guard,
+                on_dispatch=dispatch,
+                owner_scope=j.outcomes.owner_scope(None, ticket, boot),
+                late_reply_action="RemoteStopTransaction",
+            ) as call:
+                await call("RemoteStopTransaction", remote_stop_transaction(local))
+        except RecoveryRequiredError, UnavailableError, TimeoutError:
+            return  # Only independently verified closure can release the hold.
+
+    # Fresh zero/source proof restores only the original intent after any exact closure.
     async def recover(self) -> Pending | None:
         c = self.c
         await self.hold("restricted_introduction")
         journal = c.session.journal
         active = journal.active()
+        await self.request_unplugged_stop(active)
         closing_local = active if journal.is_owner_session(active) else None
         try:
             native = await c.native.read_result(
@@ -136,6 +212,13 @@ class OrdinaryRecovery:
                 raise
             return Pending(Prerequisite.LIFECYCLE, "ordinary zero hold awaits exact native closure")
         if isinstance(native, Pending):
+            if (
+                isinstance(native.cause, NativeReadinessError)
+                and native.cause.unplugged_at_zero
+                and native.cause.native.physical.native_transaction_id == active == journal.active()
+                and journal.vendor_id(active) is not None
+            ):
+                await self.hold("unplugged_session_pending")
             return native
         ready = self.control.ordinary_preflight(self, native)
         if isinstance(ready, Pending):

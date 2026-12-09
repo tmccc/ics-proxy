@@ -170,6 +170,48 @@ async def test_actual_control_mode_explains_exact_owner_closure(actual_hass, pee
     assert "status is unavailable or stale" in actual_hass.states.get(entity_id).attributes["diagnostic_summary"]
 
 
+# Intent: explain the verified identity of the blocked session without turning the saved hold into a native reading.
+async def test_actual_control_mode_identifies_previous_session_awaiting_closure(actual_hass, peer):
+    from custom_components.ics_proxy.diagnostics import async_get_config_entry_diagnostics
+
+    peer["state"].update(
+        state="reconciling",
+        healthy=False,
+        desired_control="app",
+        control_mode="waiting",
+        native_age_seconds=None,
+        diagnostics=detail()
+        | {
+            "blockers": ["ordinary_session_closure_pending"],
+            "closure_session_id": 456789,
+            "pending_commands": [],
+            "pending_command_count": 0,
+        },
+    )
+    entry = await setup(actual_hass, peer)
+    entity_id = "sensor.ics_proxy_control_mode"
+    entity = actual_hass.states.get(entity_id)
+    assert entity.state == "Verifying previous session closure"
+    assert "session 456789 closed after unplugging" in entity.attributes["diagnostic_summary"]
+    support = await async_get_config_entry_diagnostics(actual_hass, entry)
+    assert "previous session closed after unplugging" in support["summary"]
+    assert "456789" not in json.dumps(support)
+
+    for value in (PRIVATE, True, 2**31):
+        peer["state"]["diagnostics"]["closure_session_id"] = value
+        await entry.runtime_data.async_refresh()
+        assert (
+            "previous session closed after unplugging"
+            in actual_hass.states.get(entity_id).attributes["diagnostic_summary"]
+        )
+
+    peer["state"]["status_age_seconds"] = 16
+    await entry.runtime_data.async_refresh()
+    entity = actual_hass.states.get(entity_id)
+    assert entity.state in ("Waiting for verification", "unavailable")
+    assert "status is unavailable or stale" in entity.attributes["diagnostic_summary"]
+
+
 # Intent: an unconfirmed Return has ended, while an accepted Return is still in progress.
 # Why: the owner needs to know whether to wait or press Return again.
 async def test_actual_control_mode_explains_unconfirmed_return(actual_hass, peer):

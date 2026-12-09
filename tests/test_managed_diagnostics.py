@@ -12,10 +12,12 @@ import pytest
 from ics_proxy_core.engine import trial_handover_evidence
 from ics_proxy_core.engine.managed_diagnostics import snapshot
 from ics_proxy_core.engine.managed_native_repair import AUDITS, REVOCATIONS, NativeRepairAudits
+from ics_proxy_core.engine.managed_sources import ORDINARY_HOLD
 from ics_proxy_core.engine.managed_view import health_snapshot, publish_poll, refresh_for_read, with_reporting
 from ics_proxy_core.engine.native_faults import NativeContentError
 from ics_proxy_core.engine.native_http import NativeTransportUnavailableError
 from ics_proxy_core.engine.store import fingerprint
+from tests.charge_rig import positive_flow, ready
 from tests.current_rig import adjustable
 from tests.managed_rig import healthy
 from tests.prototype_rig import BOOT, START
@@ -197,6 +199,40 @@ async def test_exact_owner_closure_has_a_fresh_lifecycle_blocker(
             bench.cp, bench.connection = "B", "Plug"
             verified = await status(test, lambda value: value["normal_start_ready"])
             assert reason not in snapshot(c, verified)["blockers"]
+
+
+# Intent: explain the exact mapped session holding app control after unplugging, even without publishable telemetry.
+async def test_ordinary_unplug_diagnostics_bind_the_current_mapped_session(tmp_path, tls, unused_tcp_port, monkeypatch):
+    async with ready(tmp_path, tls, unused_tcp_port, monkeypatch) as test:
+        c, rig = test.controller, test.rig
+        journal = c.session.journal
+        local = await positive_flow(test, "daily")
+        await healthy(c)
+        rig.bench.cp, rig.bench.connection = "A", "Unplug"
+        rig.peer.paused, rig.peer.permission_enabled = True, False
+        poll = await c.tick()
+        assert poll["state"] == "reconciling"
+        assert rig.bench.firmware.effective_limit() == 0
+        assert poll.get("native_observed_at") is None
+        detail = snapshot(c, poll)
+        assert "ordinary_session_closure_pending" in detail["blockers"]
+        assert detail["closure_session_id"] == local
+
+        saved = journal.get(ORDINARY_HOLD)
+        journal.put(ORDINARY_HOLD, {**saved, "start": "unrelated start"})
+        assert "closure_session_id" not in snapshot(c, poll)
+        journal.put(ORDINARY_HOLD, saved)
+        assert (
+            await rig.bench.call(
+                test.charger,
+                uuid.uuid4().hex,
+                "StopTransaction",
+                {"transactionId": local, "timestamp": START["timestamp"], "meterStop": 1100},
+            )
+        )[0] == 3
+        assert snapshot(c, poll)["closure_session_id"] == local
+        journal.put(ORDINARY_HOLD, {**saved, "revision": c.requests.intent().revision + 1})
+        assert "closure_session_id" not in snapshot(c, poll)
 
 
 # Intent: natural owner closure retains automatic handback while a fresh native read remains unavailable.

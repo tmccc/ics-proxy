@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.3.0-rc11
+
+- Close a verified stale app/schedule session after unplugging through the existing proxy owner, and wait for both closure records before restoring control.
+- Show which previous session is holding charging at zero in Home Assistant.
+
 ## 0.3.0-rc10
 
 - Recover interrupted Return requests and preserve the next overnight schedule after a verified cutoff.

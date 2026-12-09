@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+ORDINARY_CLOSURE = "ordinary_session_closure_pending"
+
 REASONS = {
     "fault_latched": "A recorded fault still requires verified reconciliation.",
     "strict_native_refusal": "A charger-data contradiction blocks ordinary recovery; operator review is required.",
@@ -25,6 +27,7 @@ REASONS = {
     "owner_session_closure_pending": (
         "The proxy is waiting for the charger reports to confirm the local session is closed."
     ),
+    ORDINARY_CLOSURE: "Charging is on hold while the proxy verifies that the previous session closed after unplugging.",
     "cloud_disconnected": "The manufacturer cloud connection is unavailable.",
     "cloud_status_pending": "The manufacturer cloud is connected. The proxy is waiting for its next status check.",
     "boot_unverified": "The current charger connection has not completed registration verification.",
@@ -248,7 +251,7 @@ def transition(value: Any) -> dict[str, Any] | None:
 
 
 # Older proxies remain usable; missing/new optional schemas yield unavailable detail without changing base health.
-def diagnostics(value: Any, *, timeline: bool = False) -> dict[str, Any]:
+def diagnostics(value: Any, *, timeline: bool = False, include_session_id: bool = False) -> dict[str, Any]:
     if not isinstance(value, dict) or type(value.get("schema_version")) is not int or value["schema_version"] != 1:
         return {"available": False, "reason": "unsupported_or_missing"}
     if value.get("available") is not True:
@@ -303,6 +306,9 @@ def diagnostics(value: Any, *, timeline: bool = False) -> dict[str, Any]:
         "protocol": protocol(value.get("protocol")),
         "reporting_errors": number(value.get("reporting_errors")),
     }
+    local = value.get("closure_session_id")
+    if include_session_id and ORDINARY_CLOSURE in result["blockers"] and type(local) is int and 0 < local < 2**31:
+        result["closure_session_id"] = local
     if timeline:
         events = value.get("timeline")
         result["timeline"] = (
@@ -313,10 +319,10 @@ def diagnostics(value: Any, *, timeline: bool = False) -> dict[str, Any]:
 
 
 # English text is chosen locally, rather than rendering unchecked peer exception strings as advice.
-def explanation(data: dict[str, Any], *, fresh: bool, native_fresh: bool) -> str:
+def explanation(data: dict[str, Any], *, fresh: bool, native_fresh: bool, include_session_id: bool = False) -> str:
     if not fresh:
         return "Proxy status is unavailable or stale; retained diagnostic details are last known."
-    detail = diagnostics(data.get("diagnostics"))
+    detail = diagnostics(data.get("diagnostics"), include_session_id=include_session_id)
     primary_fault = label(data.get("fault"), FAULTS)
     reported_health = data.get("health_blockers")
     health = (
@@ -343,6 +349,9 @@ def explanation(data: dict[str, Any], *, fresh: bool, native_fresh: bool) -> str
     fault = detail["original_fault"]["code"] or detail["current_fault"] or primary_fault
     if fault:
         return FAULTS[fault]
+    if ORDINARY_CLOSURE in detail["blockers"] and "closure_session_id" in detail:
+        local = detail["closure_session_id"]
+        return f"Charging is on hold while the proxy verifies that session {local} closed after unplugging."
     authorization = label(data.get("start_authorization"), START_AUTHORIZATION)
     if authorization == "expired_cloud_unavailable" and native_fresh and set(blockers) == {"cloud_disconnected"}:
         return START_AUTHORIZATION[authorization]

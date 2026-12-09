@@ -5,18 +5,23 @@ from __future__ import annotations
 
 import copy
 import ssl
+import time
 import uuid
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from ics_proxy_core.engine.managed import ManagedController
+from ics_proxy_core.engine.managed_sources import ORDINARY_HOLD
+from ics_proxy_core.engine.ordinary_recovery import UNPLUGGED_STOP_GRACE
 from ics_proxy_core.engine.recovery_contracts import Pending, Prerequisite
 from ics_proxy_core.engine.security import SecurityError
 from ics_proxy_core.engine.trial_handover_evidence import HandoverEvidence
 from ics_proxy_core.engine.trial_session import TrialSession
-from tests.charge_rig import actual_stop, positive_flow, ready
+from tests.charge_rig import ChargeRig, actual_stop, positive_flow, ready, report_actual_stop
+from tests.handover_helpers import NativeVehiclePeer, crash
 from tests.managed_rig import healthy, introduced, managed_bench, managed_session, starts
 from tests.prototype_rig import START
 from tests.runtime_rig import until
@@ -184,6 +189,152 @@ async def test_unplugged_open_session_waits_then_owner_pause_closes_it(
         assert (await healthy(c))["vehicle_connected"]
         assert c.session.journal.fault.read({}) == {}
         assert not starts(rig)
+
+
+class UnpluggedSessionPeer(NativeVehiclePeer):
+    """Model the owned ceiling's effect on native offer and a separately changing native session."""
+
+    retained_local: int | None = None
+
+    def native(self, key: str) -> Any:
+        value = super().native(key)
+        if key == "CONNECTOR":
+            value[0]["offerCur"] = min(self.runtime_user, self.bench.firmware.effective_limit() * 10)
+        elif key == "SESSION" and self.retained_local is not None:
+            value["saveData"]["sessionList"][0]["_transactionId"] = self.retained_local
+        return value
+
+
+async def hold_unplugged_session(test: ChargeRig) -> int:
+    local = await positive_flow(test, "daily")
+    assert (await healthy(test.controller))["charging_session_open"]
+    test.rig.bench.cp, test.rig.bench.connection = "A", "Unplug"
+    test.rig.peer.paused, test.rig.peer.permission_enabled = True, False
+    status = await test.controller.tick()
+    assert status["state"] == "reconciling" and not status["owner_control_enabled"]
+    assert test.rig.bench.firmware.effective_limit() == 0
+    assert test.session.journal.get(ORDINARY_HOLD)["reason"] == "unplugged_session_pending"
+    assert not test.rig.bench.remote_stop.is_set()
+    return local
+
+
+def expire_unplugged_grace(test: ChargeRig) -> None:
+    journal = test.session.journal
+    hold = journal.get(ORDINARY_HOLD)
+    journal.put(ORDINARY_HOLD, {**hold, "at_epoch": time.time() - UNPLUGGED_STOP_GRACE - 1})
+
+
+def sent_stops(test: ChargeRig) -> list[int]:
+    return [frame[3]["transactionId"] for frame in test.rig.bench.device_calls if frame[2] == "RemoteStopTransaction"]
+
+
+# Intent: one exact Stop after the grace period, with or without a subsequent plug-in.
+# Why: acceptance and the journal report each leave the hold in place until independent evidence agrees.
+@pytest.mark.parametrize("replugged", [False, True], ids=["still-unplugged", "replugged"])
+async def test_unplugged_session_automatically_stops_exact_old_session(
+    tmp_path: Path,
+    tls: tuple[ssl.SSLContext, ssl.SSLContext, Path],
+    unused_tcp_port: int,
+    monkeypatch: pytest.MonkeyPatch,
+    replugged: bool,
+) -> None:
+    async with ready(tmp_path, tls, unused_tcp_port, monkeypatch, native_peer=UnpluggedSessionPeer) as test:
+        c, rig, journal = test.controller, test.rig, test.session.journal
+        local = await hold_unplugged_session(test)
+        assert journal.vendor_id(local) is not None
+        intent = c.requests.intent()
+        if replugged:
+            rig.bench.cp, rig.bench.connection = "B", "Plug"
+        expire_unplugged_grace(test)
+
+        for _ in range(3):
+            status = await c.tick()
+            assert status["state"] == "reconciling" and not status["owner_control_enabled"]
+            assert rig.bench.firmware.effective_limit() == 0
+        assert sent_stops(test) == [local]
+        assert journal.active() == local and c.requests.intent() == intent
+        assert journal.outcomes.accepted_stop(local)
+
+        assert isinstance(rig.peer, UnpluggedSessionPeer)
+        rig.peer.retained_local = local
+        await report_actual_stop(test, local)
+        status = await c.tick()
+        assert not status["owner_control_enabled"] and rig.bench.firmware.effective_limit() == 0
+        assert journal.active() is None and sent_stops(test) == [local]
+
+        rig.peer.retained_local = None
+        rig.peer.plan_session = None
+        status = await healthy(c)
+        assert status["owner_control_enabled"] and status["station_ceiling_a"] == 6
+        assert not status["charging_session_open"] and c.requests.intent() == intent
+        assert journal.fault.read({}) == {} and sent_stops(test) == [local] and not starts(rig)
+
+
+# Intent: a new process on a fresh charger Boot can settle the same closure without a second automatic Stop.
+# Why: the previous process may have sent Stop even when its final observation never reached the journal.
+async def test_unplugged_session_automatic_stop_is_not_repeated_after_restart(
+    tmp_path: Path,
+    tls: tuple[ssl.SSLContext, ssl.SSLContext, Path],
+    unused_tcp_port: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with ready(tmp_path, tls, unused_tcp_port, monkeypatch, native_peer=UnpluggedSessionPeer) as test:
+        rig, first = test.rig, test.controller
+        local = await hold_unplugged_session(test)
+        intent = first.requests.intent()
+        rig.bench.cp, rig.bench.connection = "B", "Plug"
+        expire_unplugged_grace(test)
+        await first.tick()
+        assert sent_stops(test) == [local]
+        assert test.session.journal.active() == local
+        await first.charging.close()
+        await crash(test.session)
+
+        replacement = managed_session(rig)
+        await replacement.start()
+        recovered = ManagedController(replacement)
+        async with rig.charger(replacement) as charger:
+            restarted = ChargeRig(rig, replacement, recovered, charger)
+            await introduced(rig, replacement, charger, "unplugged-stop-restart")
+            for _ in range(3):
+                status = await recovered.tick()
+                assert not status["owner_control_enabled"] and rig.bench.firmware.effective_limit() == 0
+            assert replacement.journal.active() == local
+            assert sent_stops(restarted) == [local]
+            await report_actual_stop(restarted, local)
+            rig.peer.plan_session = None
+            assert (await healthy(recovered))["owner_control_enabled"]
+            assert recovered.requests.intent() == intent
+            assert sent_stops(restarted) == [local] and not starts(rig)
+            await replacement.close()
+
+
+# Intent: fresh native evidence identifying another session cannot authorize the old automatic Stop.
+# Why: reconnecting a vehicle can supersede the observation that started the grace period.
+async def test_unplugged_session_automatic_stop_requires_same_native_session(
+    tmp_path: Path,
+    tls: tuple[ssl.SSLContext, ssl.SSLContext, Path],
+    unused_tcp_port: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with ready(tmp_path, tls, unused_tcp_port, monkeypatch, native_peer=UnpluggedSessionPeer) as test:
+        c, rig, journal = test.controller, test.rig, test.session.journal
+        local = await hold_unplugged_session(test)
+        rig.bench.cp, rig.bench.connection = "B", "Plug"
+        expire_unplugged_grace(test)
+
+        assert isinstance(rig.peer, UnpluggedSessionPeer)
+        rig.peer.retained_local = local + 1
+        status = await c.tick()
+        assert not status["owner_control_enabled"] and rig.bench.firmware.effective_limit() == 0
+        assert not sent_stops(test) and journal.active() == local and not starts(rig)
+        rig.peer.retained_local = None
+        await rig.bench.call(
+            test.charger,
+            uuid.uuid4().hex,
+            "StopTransaction",
+            {"transactionId": local, "timestamp": START["timestamp"], "meterStop": 1100},
+        )
 
 
 # Intent: an already admitted managed service can restart, prove owned zero and release6 while the car is absent.

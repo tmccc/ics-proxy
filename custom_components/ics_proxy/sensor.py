@@ -12,7 +12,7 @@ from homeassistant.helpers.restore_state import ExtraStoredData, RestoredExtraDa
 
 from . import ProxyEntry
 from .coordinator import ProxyCoordinator
-from .diagnostic_view import diagnostics, explanation, label
+from .diagnostic_view import ORDINARY_CLOSURE, diagnostics, explanation, label
 from .entity import ProxyEntity
 
 VALUES = (
@@ -146,6 +146,14 @@ class ProxySensor(ProxyEntity, SensorEntity):
                 mode = "waiting"
             if mode in NATIVE_CONTROL_MODES and not self.native_fresh:
                 mode = "waiting"
+            if (
+                mode == "waiting"
+                and data.get("state") == "reconciling"
+                and data.get("desired_control") == "app"
+                and self.coordinator.last_update_success
+                and ORDINARY_CLOSURE in diagnostics(data.get("diagnostics")).get("blockers", ())
+            ):
+                return "Verifying previous session closure"
             return CONTROL_MODE_LABELS.get(mode, CONTROL_MODE_LABELS["waiting"])
         if self.key == "last_session_energy":
             return data.get("last_session_energy_kwh")
@@ -234,6 +242,7 @@ class ProxySensor(ProxyEntity, SensorEntity):
                     self.coordinator.data,
                     fresh=fresh,
                     native_fresh=self.native_fresh,
+                    include_session_id=True,
                 ),
                 "diagnostic_details": {
                     key: detail[key]

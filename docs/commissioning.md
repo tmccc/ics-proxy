@@ -207,6 +207,7 @@ saved status to identify what needs attention.
 | `charger_disconnected` or `boot_unverified` | Check the charger connection. After a restart or reconnect, the proxy needs a fresh charger Boot and independent readings before it permits charging again. |
 | `cloud_disconnected` | Check the vendor connection. The proxy retries it while keeping the charger listener open. Fresh charger evidence can make local controls available, and local Start requires valid cached authorization. A clean automatic Pause can release when the vendor returns and recovery checks pass. |
 | `native_stale` or `native_observation_unavailable` | Check the charger’s local network connection and HTTP readings. Charging may continue while readings are missing. |
+| **Verifying previous session closure** | The proxy holds charging after an unplug until it verifies the previous session closed. If this persists, check the session named in the Control mode details. Use **Pause charger** to request closure and wait for verified **Paused locally** before returning to app/schedule control. |
 | `command_outcome_unknown` or **Needs attention** after Start or Stop | Read the matching `incident` report above. For a Stop, choose `stop` for a local request or `vendor-stop` for a vendor-app request. Verify the charger’s actual state before acting on an uncertain result. |
 
 In normal app or schedule operation, three unavailable or stale full supervision checks trigger a request for

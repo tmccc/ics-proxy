@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from .managed_intent import unfinished_owner_requests
 from .managed_native_repair import AUDITS, REVOCATIONS, repair_pending, repair_revoked, repair_sources
+from .managed_sources import ORDINARY_HOLD
 from .security import SecurityError
 from .stop_settlement import STOP_SESSION, resolve_joined_stop_acceptance, stop_receipt_rejected
 from .store import RecoveryRequiredError, fingerprint
@@ -49,6 +50,7 @@ ACTIONS = frozenset(
         "temporary_schedule",
     }
 )
+ORDINARY_CLOSURE = "ordinary_session_closure_pending"
 
 
 # Reject implausible/overflowing times without trying to reconstruct missing historical receipt timestamps.
@@ -183,6 +185,27 @@ def pending_commands(c: ManagedController, now: float) -> tuple[list[dict[str, A
     return commands, len(rows)
 
 
+# Report the saved wait for closure without presenting it as a current reading from the charger.
+def ordinary_closure_session(c: ManagedController) -> int | None:
+    journal = c.session.journal
+    hold = journal.get(ORDINARY_HOLD, {})
+    if hold.get("reason") != "unplugged_session_pending" or not c.ordinary.active():
+        return None
+    local = hold.get("closure_local", hold.get("local"))
+    if type(local) is not int or not 0 < local < 2**31:
+        return None
+    active = journal.active()
+    if active is None:
+        return local if journal.latest_mapped_stop(local) else None
+    if (
+        active == local == hold.get("local")
+        and journal.vendor_id(local) is not None
+        and c.ordinary.start_digest(local) == hold.get("start")
+    ):
+        return local
+    return None
+
+
 # This synchronous projection reads retained state only: it never calls tick, audit, reconciliation or charger I/O.
 def snapshot(c: ManagedController, status: dict[str, Any], now: float | None = None) -> dict[str, Any]:
     current = time.time() if now is None else now
@@ -194,6 +217,7 @@ def snapshot(c: ManagedController, status: dict[str, Any], now: float | None = N
         gateway, journal = c.session.gateway, c.session.journal
         reconciliation = status.get("operator_reconciliation_required", False)
         owner_closure_pending = False
+        closure_session = None
         if (
             fault is None
             and status.get("state") == "reconciling"
@@ -206,6 +230,7 @@ def snapshot(c: ManagedController, status: dict[str, Any], now: float | None = N
             if local is None and owner_recovery.held_owner_stop_pending(c):
                 local = journal.active()
             owner_closure_pending = local is not None and c.native.owner_closure_observed(local, current)
+            closure_session = ordinary_closure_session(c)
         for present, reason in (
             (status.get("fault") == "native_observation_unavailable", "native_observation_unavailable"),
             (status.get("fault") == "current_update_pending", "current_update_pending"),
@@ -214,6 +239,7 @@ def snapshot(c: ManagedController, status: dict[str, Any], now: float | None = N
             (gateway.authorisation.expired_pending(), "cloud_start_grant_expired"),
             (status.get("charger_connected") is False, "charger_disconnected"),
             (owner_closure_pending, "owner_session_closure_pending"),
+            (closure_session is not None, ORDINARY_CLOSURE),
             (status.get("cloud_connected") is False, "cloud_disconnected"),
             (status.get("boot_verified") is False, "boot_unverified"),
             (
@@ -239,6 +265,7 @@ def snapshot(c: ManagedController, status: dict[str, Any], now: float | None = N
             "original_fault": fault,
             "current_fault": status.get("fault") if status.get("fault") in FAULTS else None,
             "blockers": blockers,
+            **({"closure_session_id": closure_session} if closure_session is not None else {}),
             "recovery": recovery,
             "pending_commands": commands,
             "pending_command_count": count,
