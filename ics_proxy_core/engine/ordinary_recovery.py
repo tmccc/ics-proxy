@@ -215,7 +215,8 @@ class OrdinaryRecovery:
             return Pending(Prerequisite.LIFECYCLE, "ordinary zero hold awaits exact native closure")
         if isinstance(native, Pending):
             if (
-                isinstance(native.cause, NativeReadinessError)
+                active is not None
+                and isinstance(native.cause, NativeReadinessError)
                 and native.cause.unplugged_at_zero
                 and native.cause.native.physical.native_transaction_id == active == journal.active()
                 and journal.vendor_id(active) is not None
