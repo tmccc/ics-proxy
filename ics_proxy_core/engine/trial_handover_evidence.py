@@ -56,6 +56,18 @@ class HandoverEvidence:
             return elapsed is None and recorded is None
         return 0 <= elapsed - recorded <= max_age
 
+    # A disconnected cable and an open marker establish a closure wait only with actual zero output.
+    @property
+    def unplugged_session_at_zero(self) -> bool:
+        return (
+            self.physical.cp == "A"
+            and self.physical.connection == "Unplug"
+            and self.physical.transaction_open
+            and self.physical.native_transaction_id is not None
+            and self.output_limit_a == 0
+            and all(value == 0 for value in self.currents_a + self.powers_w)
+        )
+
     # Hash the complete private view, not a public boolean or the proxy's desired profile.
     @property
     def digest(self) -> str:

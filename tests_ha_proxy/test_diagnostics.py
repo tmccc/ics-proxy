@@ -213,6 +213,72 @@ async def test_actual_control_mode_identifies_previous_session_awaiting_closure(
     assert "status is unavailable or stale" in entity.attributes["diagnostic_summary"]
 
 
+# Intent: distinguish the available Stop outcomes, including when iCS is offline.
+# Why: a charger reply can be known before closure, and private wire IDs are irrelevant to the operator.
+async def test_actual_control_mode_explains_previous_session_stop_outcome(actual_hass, peer):
+    from custom_components.ics_proxy.diagnostics import async_get_config_entry_diagnostics
+
+    values = detail() | {
+        "blockers": ["ordinary_session_closure_pending", "cloud_disconnected"],
+        "closure_session_id": 456789,
+        "pending_commands": [],
+        "pending_command_count": 0,
+    }
+    peer["state"].update(
+        state="waiting_for_cloud",
+        healthy=False,
+        cloud_connected=False,
+        desired_control="app",
+        control_mode="waiting",
+        native_age_seconds=None,
+        diagnostics=values,
+    )
+    entry = await setup(actual_hass, peer)
+    entity_id = "sensor.ics_proxy_control_mode"
+    for outcome, message in (
+        ("accepted", "charger accepted Stop for session 456789"),
+        ("rejected", "charger rejected Stop for session 456789"),
+        ("unconfirmed", "Stop outcome for session 456789 is unconfirmed"),
+        ("joined", "following an earlier Stop for session 456789"),
+    ):
+        peer["state"]["diagnostics"]["closure_stop_outcome"] = outcome
+        await entry.runtime_data.async_refresh()
+        entity = actual_hass.states.get(entity_id)
+        attributes = entity.attributes
+        assert entity.state == "Verifying previous session closure"
+        assert message in attributes["diagnostic_summary"]
+        assert "manufacturer cloud connection is unavailable" in attributes["diagnostic_summary"]
+        assert attributes["diagnostic_details"]["closure_stop_outcome"] == outcome
+        support = await async_get_config_entry_diagnostics(actual_hass, entry)
+        assert "456789" not in json.dumps(support)
+
+    peer["state"]["diagnostics"]["closure_stop_outcome"] = PRIVATE
+    await entry.runtime_data.async_refresh()
+    entity = actual_hass.states.get(entity_id)
+    assert PRIVATE not in json.dumps(dict(entity.attributes))
+    assert "session 456789 closed after unplugging" in entity.attributes["diagnostic_summary"]
+
+    peer["state"]["diagnostics"]["closure_delivery_pending"] = True
+    await entry.runtime_data.async_refresh()
+    assert actual_hass.states.get(entity_id).state == "Verifying previous session closure"
+    for cloud_online in (True, False):
+        blockers = ["lifecycle_acknowledgement_pending"]
+        if not cloud_online:
+            blockers.append("cloud_disconnected")
+        peer["state"].update(state="reconciling" if cloud_online else "waiting_for_cloud", cloud_connected=cloud_online)
+        peer["state"]["diagnostics"].update(blockers=blockers)
+        await entry.runtime_data.async_refresh()
+        entity = actual_hass.states.get(entity_id)
+        attributes = entity.attributes
+        assert entity.state == "Awaiting iCS acknowledgement"
+        assert "session 456789 is closed and output is 0 A" in attributes["diagnostic_summary"]
+        assert "Waiting for iCS to acknowledge the Stop report" in attributes["diagnostic_summary"]
+        assert ("manufacturer cloud connection is unavailable" in attributes["diagnostic_summary"]) is not cloud_online
+        assert attributes["diagnostic_details"]["closure_delivery_pending"] is True
+        support = await async_get_config_entry_diagnostics(actual_hass, entry)
+        assert "456789" not in json.dumps(support)
+
+
 # Intent: an unconfirmed Return has ended, while an accepted Return is still in progress.
 # Why: the owner needs to know whether to wait or press Return again.
 async def test_actual_control_mode_explains_unconfirmed_return(actual_hass, peer):

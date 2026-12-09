@@ -656,11 +656,11 @@ class ManagedController:
             return PollStatus("starting")
         try:
             try:
-                self.commands.decide(self.prepare_offline_pause, priority=CommandPriority.RESTRICT)
+                await self.ordinary.prepare_offline_pause()
             except JournalStartBusy:
                 self.latest_native = None
                 await asyncio.sleep(0.1)
-                self.commands.decide(self.prepare_offline_pause, priority=CommandPriority.RESTRICT)
+                await self.ordinary.prepare_offline_pause()
             recovery_pending = await self.recovery.advance()
             if j.fault.latched():
                 return PollStatus("attention", j.fault.classification())

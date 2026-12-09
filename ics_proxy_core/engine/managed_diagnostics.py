@@ -7,11 +7,20 @@ import sqlite3
 import time
 from typing import TYPE_CHECKING, Any
 
+from .control_decisions import StopDecision
 from .managed_intent import unfinished_owner_requests
 from .managed_native_repair import AUDITS, REVOCATIONS, repair_pending, repair_revoked, repair_sources
 from .managed_sources import ORDINARY_HOLD
 from .security import SecurityError
-from .stop_settlement import STOP_SESSION, resolve_joined_stop_acceptance, stop_receipt_rejected
+from .stop_settlement import (
+    STOP_SESSION,
+    StopPredecessors,
+    bound_stop_ids,
+    owner_stop_reply,
+    predecessor_stop_reply,
+    resolve_joined_stop_acceptance,
+    stop_receipt_rejected,
+)
 from .store import RecoveryRequiredError, fingerprint
 
 if TYPE_CHECKING:
@@ -185,25 +194,73 @@ def pending_commands(c: ManagedController, now: float) -> tuple[list[dict[str, A
     return commands, len(rows)
 
 
-# Report the saved wait for closure without presenting it as a current reading from the charger.
-def ordinary_closure_session(c: ManagedController) -> int | None:
+# Report only the reply for the saved attempt or an exact predecessor selected by the shared Stop decision.
+def ordinary_closure_outcome(c: ManagedController, local: int) -> str:
     journal = c.session.journal
-    hold = journal.get(ORDINARY_HOLD, {})
-    if hold.get("reason") != "unplugged_session_pending" or not c.ordinary.active():
-        return None
-    local = hold.get("closure_local", hold.get("local"))
-    if type(local) is not int or not 0 < local < 2**31:
-        return None
-    active = journal.active()
-    if active is None:
-        return local if journal.latest_mapped_stop(local) else None
-    if (
-        active == local == hold.get("local")
-        and journal.vendor_id(local) is not None
-        and c.ordinary.start_digest(local) == hold.get("start")
-    ):
-        return local
-    return None
+    attempt = journal.get(ORDINARY_HOLD, {}).get("closure_stop")
+    if attempt is None:
+        return "pending"
+    if not isinstance(attempt, dict):
+        return "unconfirmed"
+    ticket, boot, decision = (attempt.get(key) for key in ("ticket", "boot", "decision"))
+    if not isinstance(ticket, str) or not isinstance(boot, str):
+        return "unconfirmed"
+    if not all(len(value) == 32 and value.isprintable() for value in (ticket, boot)):
+        return "unconfirmed"
+    if decision == StopDecision.ACCEPTED.value:
+        return "accepted"  # The shared decision saved an exact prior acceptance on this hold.
+    if decision == StopDecision.WAIT_FOR_REPORT.value:
+        binding = attempt.get("predecessor")
+        if not isinstance(binding, dict) or binding.get("joined") != 1:
+            return "unconfirmed"
+        earlier = StopPredecessors(
+            local,
+            local_requests=bound_stop_ids(binding, "local_attempts", ticket),
+            owner_wires=bound_stop_ids(binding, "owner_wire_attempts", ticket),
+            vendor_mutations=bound_stop_ids(binding, "vendor_attempts", ticket),
+            unidentified_shutdown_stop=binding.get("unidentified_shutdown_stop") is True,
+        )
+        reply = predecessor_stop_reply(journal.outcomes, local, earlier)
+        if reply is not None:
+            return reply.lower()
+        windows = c.session.gateway.charger.reply_windows(live_only=True)
+        attempts = {
+            "local": earlier.local_requests,
+            "owner_wire": earlier.owner_wires,
+            "vendor": earlier.vendor_mutations,
+        }
+        if windows and any(
+            session == local and identifier in attempts.get(origin, ())
+            for origin, identifier, session in journal.outcomes.open_stop_replies(windows, boot=boot)
+        ):
+            return "joined"
+        return "unconfirmed"
+    if decision == StopDecision.SEND.value:
+        wires = tuple(
+            wire
+            for wire in journal.outcomes.owner_wires("ticket", ticket)
+            if wire.boot == boot
+            and wire.request is None
+            and wire.action == "RemoteStopTransaction"
+            and wire.local == local
+        )
+        reply = owner_stop_reply(wires)
+        return reply.lower() if reply is not None else "unconfirmed"
+    return "unconfirmed"
+
+
+# Local closure needs both the exact Stop report and a fresh independent reading at verified zero.
+def ordinary_closure_verified(c: ManagedController, local: int, now: float) -> bool:
+    if not c.session.journal.outcomes.stop_report_closed(local):
+        return False
+    native = c.native.current_idle_admission_sample()
+    if native is None or not 0 <= now - native.physical.observed_at <= 5 or not native.is_fresh(5):
+        return False
+    try:
+        c.native.require(native, closed=True)
+    except SecurityError:
+        return False
+    return c.native.station_zero_refusal(list(native.physical.resources)) is None
 
 
 # This synchronous projection reads retained state only: it never calls tick, audit, reconciliation or charger I/O.
@@ -220,17 +277,28 @@ def snapshot(c: ManagedController, status: dict[str, Any], now: float | None = N
         closure_session = None
         if (
             fault is None
-            and status.get("state") == "reconciling"
+            and status.get("state") in ("reconciling", "waiting_for_cloud")
             and status.get("fault") is None
             and status.get("charger_connected") is True
             and status.get("boot_verified") is True
         ):
-            owner_recovery = gateway.controls.decisions.recovery
-            local = owner_recovery.held_owner_closure(c)
-            if local is None and owner_recovery.held_owner_stop_pending(c):
-                local = journal.active()
-            owner_closure_pending = local is not None and c.native.owner_closure_observed(local, current)
-            closure_session = ordinary_closure_session(c)
+            if status.get("state") == "reconciling":
+                owner_recovery = gateway.controls.decisions.recovery
+                local = owner_recovery.held_owner_closure(c)
+                if local is None and owner_recovery.held_owner_stop_pending(c):
+                    local = journal.active()
+                owner_closure_pending = local is not None and c.native.owner_closure_observed(local, current)
+            closure_session = c.ordinary.held_unplugged_session()
+        closure_verified = closure_session is not None and ordinary_closure_verified(c, closure_session, current)
+        closure_delivery_pending = (
+            closure_verified
+            and journal.db.execute(
+                "SELECT 1 FROM outbox o JOIN transactions t ON t.local=o.local "
+                "WHERE o.local=? AND o.action='StopTransaction' AND o.payload=t.stop LIMIT 1",
+                (closure_session,),
+            ).fetchone()
+            is not None
+        )
         for present, reason in (
             (status.get("fault") == "native_observation_unavailable", "native_observation_unavailable"),
             (status.get("fault") == "current_update_pending", "current_update_pending"),
@@ -239,14 +307,17 @@ def snapshot(c: ManagedController, status: dict[str, Any], now: float | None = N
             (gateway.authorisation.expired_pending(), "cloud_start_grant_expired"),
             (status.get("charger_connected") is False, "charger_disconnected"),
             (owner_closure_pending, "owner_session_closure_pending"),
-            (closure_session is not None, ORDINARY_CLOSURE),
+            (closure_session is not None and not closure_verified, ORDINARY_CLOSURE),
             (status.get("cloud_connected") is False, "cloud_disconnected"),
             (status.get("boot_verified") is False, "boot_unverified"),
             (
                 status.get("desired_control") == "paused" and status.get("local_hold_verified") is not True,
                 "pause_verification_pending",
             ),
-            (bool(status.get("pending_lifecycle_events")), "lifecycle_acknowledgement_pending"),
+            (
+                closure_delivery_pending or bool(status.get("pending_lifecycle_events")),
+                "lifecycle_acknowledgement_pending",
+            ),
             (reconciliation is True, "command_outcome_unknown"),
             (type(reconciliation) is not bool, "status_unavailable"),
             (bool(status.get("vendor_reply_storage_pending")), "vendor_reply_storage_pending"),
@@ -265,7 +336,15 @@ def snapshot(c: ManagedController, status: dict[str, Any], now: float | None = N
             "original_fault": fault,
             "current_fault": status.get("fault") if status.get("fault") in FAULTS else None,
             "blockers": blockers,
-            **({"closure_session_id": closure_session} if closure_session is not None else {}),
+            **(
+                {
+                    "closure_session_id": closure_session,
+                    "closure_stop_outcome": ordinary_closure_outcome(c, closure_session),
+                }
+                if closure_session is not None and (not closure_verified or closure_delivery_pending)
+                else {}
+            ),
+            **({"closure_delivery_pending": True} if closure_delivery_pending else {}),
             "recovery": recovery,
             "pending_commands": commands,
             "pending_command_count": count,

@@ -301,7 +301,10 @@ class Peer:
         return any(wire != ignore_unanswered or reply.done() for wire, reply in self._pending.items())
 
     # Only dispatched calls with a receiver can still record a reply, including after their caller times out.
-    def reply_windows(self) -> tuple[str, ...]:
+    def reply_windows(self, *, live_only: bool = False) -> tuple[str, ...]:
+        if live_only and self._late_receivers:
+            now = asyncio.get_running_loop().time()
+            return (*self._receivers, *(wire for wire, late in self._late_receivers.items() if late.timer.when() > now))
         return (*self._receivers, *self._late_receivers)
 
     # Use the shared queue for state decisions made from replies, including during exception cleanup.

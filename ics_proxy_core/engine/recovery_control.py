@@ -97,7 +97,9 @@ class RecoveryControl:
         return c.released_epoch != c.session.gateway._charger_epoch
 
     # Offline replacement holds zero; only a clean app interruption keeps permission to restore the schedule.
-    def prepare_offline_pause(self, c: ManagedController) -> None:
+    def prepare_offline_pause(
+        self, c: ManagedController, *, check_unplug: bool = False
+    ) -> tuple[int, AuthorityStamp] | None:
         g, j = c.session.gateway, c.session.journal
         intent = c.requests.intent()
         scope = current_scope(g)
@@ -108,18 +110,29 @@ class RecoveryControl:
             and c.session.runtime.status.vendor_failed_scope == scope
             and c.native.introduction_lineage == scope.lineage
             and c.native.acknowledged_lineage != scope.lineage
+            and not c.native.introduction_pending
             and intent.mode == "app"
             and self.held_owner_closure(c) is None
             and not self.held_owner_stop_pending(c)
         ):
             with j.atomic(retry_busy=True):
                 can_restore = not isinstance(self.offline_return_decision(c), Pending)
+                # An open session or unsettled delivery stays with the exact unplug hold.
+                # Settled debt allows the normal automatic Pause to verify idle and admit offline Start.
+                if not can_restore and self.ordinary(c.charging):
+                    if c.ordinary.held_unplugged_session() is not None:
+                        return None
+                    local = j.active()
+                    if check_unplug and local is not None and j.vendor_id(local) is not None:
+                        if (authority := c.authority()) is not None:
+                            return local, authority
                 paused = write_intent(j, intent, "paused")
                 if can_restore:
                     record_automatic_pause(j, paused, "cloud_connection_failed")
                 else:
                     j.put(OFFLINE_PAUSE, True)
                 g.controls._claim(True, stopping=True)
+        return None
 
     # Automatic Return never assumes authority over an outstanding owner operation or an unsettled session.
     def offline_return_decision(self, c: ManagedController) -> GateDecision:
@@ -247,14 +260,19 @@ class RecoveryControl:
         c, j = charging.controller, self.journal
         return (
             not c.stopping
-            and (not j.fault.read())
-            and (j.phase.read().operating)
-            and (c.requests.intent().mode == "app")
-            and (not c.current.pending())
-            and (charging.lease is None)
-            and (charging.state().get("state") in (None, "completed") or self.verified_normal(charging))
-            and (j.current_change.read().state not in ("interrupted", "uncertain"))
+            and not j.fault.read()
+            and j.phase.read().operating
+            and c.requests.intent().mode == "app"
+            and self._ordinary_lifecycle_available()
         )
+
+    # Use the same eligibility during startup, before the managed controller is available.
+    def _ordinary_lifecycle_available(self) -> bool:
+        j = self.journal
+        if j.starts.lease is not None or j.current_change.read().unresolved:
+            return False
+        charge = j.get("managed_test_charge", {})
+        return charge.get("state") in (None, "completed") or self._verified_normal_start(charge) is not None
 
     # A newer explicit Pause or control revision immediately invalidates the saved positive recovery authority.
     def ordinary_active(self, c: ManagedController) -> bool:
@@ -451,6 +469,14 @@ class RecoveryControl:
             "at_epoch": time.time(),
         }
 
+    # Bind a new unplug observation to the original Start and keep an existing grace window on re-observation.
+    @staticmethod
+    def _bind_mapped_unplug(hold: dict[str, Any], local: int, start: str) -> dict[str, Any]:
+        if hold.get("local") != local or hold.get("start") != start or hold.get("closure_local") is not None:
+            return hold
+        at_epoch = hold["at_epoch"] if hold.get("reason") == "unplugged_session_pending" else time.time()
+        return {**hold, "reason": "unplugged_session_pending", "closure_local": local, "at_epoch": at_epoch}
+
     # Maintain the existing hold while its exact pending lifecycle advances.
     def _save_ordinary_hold(
         self, c: ManagedController, reason: str, local: int | None, start: str | None, owner_closure: int | None
@@ -462,15 +488,12 @@ class RecoveryControl:
             current = self._new_ordinary_hold(reason, c.requests.intent().revision, local, start, c.current.selected())
         if (
             local is not None
-            and current.get("local") == local
-            and current.get("start") == start
+            and start is not None
             and j.vendor_id(local) is not None
-            and current.get("closure_local") is None
             and (reason == "unplugged_session_pending" or current.get("reason") == "unplugged_session_pending")
         ):
             # A verified unplug can occur during an earlier native or connection hold.
-            at_epoch = current["at_epoch"] if current.get("reason") == "unplugged_session_pending" else time.time()
-            current = {**current, "reason": "unplugged_session_pending", "closure_local": local, "at_epoch": at_epoch}
+            current = self._bind_mapped_unplug(current, local, start)
         if current.get("local") is not None and local is None:
             old = j.db.execute("SELECT stop FROM transactions WHERE local=?", (current["local"],)).fetchone()
             if old is not None and old["stop"] is not None:
@@ -915,14 +938,56 @@ class RecoveryControl:
             j.phase.begin_introduction()
         else:
             with j.atomic():
+                selected_current = session._commissioned_selection()
                 self.recognize_owner_closure(
                     handover,
                     native,
                     inventory_audited=True,
-                    selected_current=session._commissioned_selection(),
+                    selected_current=selected_current,
                 )
+                self.record_mapped_unplug(handover, native, selected_current)
                 j.phase.recover()
         self._startup_zero_scope = startup_zero_scope
+
+    # Bind an independently audited unplug before a failed iCS registration can claim Pause.
+    def record_mapped_unplug(
+        self, handover: NativeBoundedHandover, native: HandoverEvidence, selected_current: int | None
+    ) -> None:
+        j = self.journal
+        local, saved_intent = j.active(), j.get("managed_control_intent")
+        if (
+            selected_current is None
+            or saved_intent is None
+            or local is None
+            or local != native.physical.native_transaction_id
+            or not handover.allow_unplugged
+            or not native.unplugged_session_at_zero
+            or not native.is_fresh(5)
+            or not handover.commissioned_binding_matches(native)
+            or j.vendor_id(local) is None
+            or not recorded_station_profile(j, handover.spec.digest, handover.spec.boot_digest)
+        ):
+            return
+        intent = decode_intent(saved_intent)
+        if intent.mode != "app" or j.fault.read() or not self._ordinary_lifecycle_available():
+            return
+        row = j.db.execute("SELECT start FROM transactions WHERE local=? AND stop IS NULL", (local,)).fetchone()
+        if row is None:
+            return
+        start = fingerprint(json.loads(row["start"]))
+        previous = j.get(KEY, {})
+        hold = previous
+        if hold.get("state") != "holding" or hold.get("revision") != intent.revision:
+            hold = self._new_ordinary_hold("unplugged_session_pending", intent.revision, local, start, selected_current)
+        elif hold.get("reason") not in (
+            "native_observation_unavailable",
+            "restricted_introduction",
+            "unplugged_session_pending",
+        ):
+            return
+        updated = self._bind_mapped_unplug(hold, local, start)
+        if updated != previous:
+            j.put(KEY, updated)
 
     # A fresh audit can recognize closure during introduction or under an existing hold for this session.
     def recognize_owner_closure(
@@ -1056,6 +1121,7 @@ class RecoveryControl:
                     self.recognize_owner_closure(
                         handover, native, inventory_audited=True, selected_current=selected_current
                     )
+                    self.record_mapped_unplug(handover, native, selected_current)
                 journal.control.hold(journal.get("control", {}))
             return True
         return False

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import ssl
 import time
@@ -23,8 +24,9 @@ from ics_proxy_core.engine.trial_session import TrialSession
 from tests.charge_rig import ChargeRig, actual_stop, positive_flow, ready, report_actual_stop
 from tests.handover_helpers import NativeVehiclePeer, crash
 from tests.managed_rig import healthy, introduced, managed_bench, managed_session, starts
-from tests.prototype_rig import START
+from tests.prototype_rig import BOOT, START
 from tests.runtime_rig import until
+from tests.test_managed_vendor_catchup import CatchupBench
 from tests.test_native_bounded import IDENTITY, native, spec
 from tests.test_ordinary_recovery import close_session
 from tests.tls_support import tls as tls
@@ -208,8 +210,8 @@ class UnpluggedSessionPeer(NativeVehiclePeer):
 
 
 # Start a real mapped test session and observe the installed zero hold before advancing time.
-async def hold_unplugged_session(test: ChargeRig) -> int:
-    local = await positive_flow(test, "daily")
+async def hold_unplugged_session(test: ChargeRig, source: str = "daily") -> int:
+    local = await positive_flow(test, source)
     assert (await healthy(test.controller))["charging_session_open"]
     test.rig.bench.cp, test.rig.bench.connection = "A", "Unplug"
     test.rig.peer.paused, test.rig.peer.permission_enabled = True, False
@@ -273,6 +275,257 @@ async def test_unplugged_session_automatically_stops_exact_old_session(
         assert status["owner_control_enabled"] and status["station_ceiling_a"] == 6
         assert not status["charging_session_open"] and c.requests.intent() == intent
         assert journal.fault.read({}) == {} and sent_stops(test) == [local] and not starts(rig)
+
+
+# Intent: close the exact unplugged session whether the cable is removed before or during the iCS outage.
+# Why: local closure can be queued while restoring app authority still requires iCS to receive the real Stop report.
+@pytest.mark.parametrize(
+    ("unplug_during_outage", "manual_start"),
+    [(False, False), (True, False), (False, True)],
+    ids=["existing-unplug-hold", "unplug-while-offline", "mapped-manual-start"],
+)
+async def test_unplugged_session_stops_locally_and_waits_for_cloud_delivery(
+    tmp_path: Path,
+    tls: tuple[ssl.SSLContext, ssl.SSLContext, Path],
+    unused_tcp_port: int,
+    monkeypatch: pytest.MonkeyPatch,
+    unplug_during_outage: bool,
+    manual_start: bool,
+) -> None:
+    async with ready(
+        tmp_path,
+        tls,
+        unused_tcp_port,
+        monkeypatch,
+        native_peer=UnpluggedSessionPeer,
+        bench_type=CatchupBench,
+        owner_tag="APP_OWNER" if manual_start else None,
+    ) as test:
+        c, rig, j = test.controller, test.rig, test.session.journal
+        bench = rig.bench
+        assert isinstance(bench, CatchupBench)
+        if manual_start:
+            request = uuid.uuid4().hex
+            c.command(request, "start", c.requests.intent().revision)
+            await c.charging.settle()
+        if unplug_during_outage:
+            local = await positive_flow(test, "daily")
+            assert (await healthy(c))["charging_session_open"]
+            await c.ordinary.hold("restricted_introduction")
+            expire_unplugged_grace(test)
+            assert j.get(ORDINARY_HOLD)["reason"] == "restricted_introduction"
+            assert bench.firmware.effective_limit() == 0
+        else:
+            local = await hold_unplugged_session(test, "local" if manual_start else "daily")
+        starts_before = len(starts(rig))
+        assert starts_before == int(manual_start)
+        if manual_start:
+            assert c.requests.receipt(request)["state"] == "completed"
+        vendor = j.vendor_id(local)
+        assert vendor is not None
+        intent = c.requests.intent()
+        initial_hold_at = j.get(ORDINARY_HOLD)["at_epoch"]
+
+        await bench.vendor_outage()
+        await until(lambda: not test.session.runtime.vendor_registered)
+        if unplug_during_outage:
+            bench.cp, bench.connection = "A", "Unplug"
+            rig.peer.paused, rig.peer.permission_enabled = True, False
+        status = await c.tick()
+        assert not status["cloud_connected"] and not status["owner_control_enabled"] and not sent_stops(test)
+        hold = j.get(ORDINARY_HOLD)
+        assert hold["reason"] == "unplugged_session_pending" and hold["closure_local"] == local
+        if unplug_during_outage:
+            assert hold["at_epoch"] > initial_hold_at
+
+        expire_unplugged_grace(test)
+        status = await c.tick()
+        assert not status["owner_control_enabled"] and bench.firmware.effective_limit() == 0
+        assert j.active() == local and j.outcomes.accepted_stop(local)
+        assert sent_stops(test) == [local] and c.requests.intent() == intent
+
+        await close_session(rig, test.session, test.charger, local, delivered=False)
+        queued = j.next_delivery()
+        assert queued is not None and (queued.action, queued.transaction, queued.state) == (
+            "StopTransaction", local, "queued"
+        )
+        assert j.outcomes.stop_report_closed(local)
+        status = await c.tick()
+        assert not status["owner_control_enabled"] and bench.firmware.effective_limit() == 0
+
+        bench.hold_stop = queued.payload["timestamp"]
+        bench.vendor_available = True
+        try:
+            await asyncio.wait_for(bench.stop_waiting.wait(), 8)
+            assert test.session.runtime.vendor_registered and j.next_delivery() == replace(queued, state="inflight")
+            status = await c.tick()
+            assert not status["owner_control_enabled"] and bench.firmware.effective_limit() == 0
+        finally:
+            bench.release_stop.set()
+
+        await until(lambda: j.next_delivery() is None)
+        status = await healthy(c)
+        assert status["owner_control_enabled"] and status["station_ceiling_a"] == 6
+        assert bench.firmware.effective_limit() == 6 and c.requests.intent() == intent
+        assert [frame[3] for frame in bench.calls if frame[:3] == [2, queued.token, "StopTransaction"]] == [
+            queued.payload | {"transactionId": vendor}
+        ]
+        assert sent_stops(test) == [local] and len(starts(rig)) == starts_before
+
+
+# Intent: preserve app intent when an offline replacement Boot introduces an unplugged session or its queued Stop.
+# Why: even the first verified unplug on the new Boot should start an exact grace period and allow eventual app release.
+@pytest.mark.parametrize(
+    "when_unplugged",
+    ["before-outage", "on-replacement-startup", "on-replacement-boot", "on-first-owner-poll", "stop-already-queued"],
+)
+async def test_unplugged_session_stops_locally_after_offline_replacement_boot(
+    tmp_path: Path,
+    tls: tuple[ssl.SSLContext, ssl.SSLContext, Path],
+    unused_tcp_port: int,
+    monkeypatch: pytest.MonkeyPatch,
+    when_unplugged: str,
+) -> None:
+    async with ready(
+        tmp_path, tls, unused_tcp_port, monkeypatch, native_peer=UnpluggedSessionPeer, bench_type=CatchupBench
+    ) as initial:
+        rig = initial.rig
+        bench = rig.bench
+        assert isinstance(bench, CatchupBench)
+        unplug_after_crash = when_unplugged in ("on-replacement-startup", "on-replacement-boot", "on-first-owner-poll")
+        if unplug_after_crash:
+            local = await positive_flow(initial, "daily")
+            assert (await healthy(initial.controller))["charging_session_open"]
+            await initial.controller.ordinary.hold("restricted_introduction")
+            expire_unplugged_grace(initial)
+            before_unplug = initial.session.journal.get(ORDINARY_HOLD)
+            assert before_unplug["reason"] == "restricted_introduction" and bench.firmware.effective_limit() == 0
+        else:
+            local = await hold_unplugged_session(initial)
+        intent = initial.controller.requests.intent()
+        await bench.vendor_outage()
+        closed_before_boot = when_unplugged == "stop-already-queued"
+        if closed_before_boot:
+            await close_session(rig, initial.session, initial.charger, local, delivered=False)
+            await initial.controller.tick()
+        await crash(initial.session)
+        if when_unplugged == "on-replacement-startup":
+            bench.cp, bench.connection = "A", "Unplug"
+            rig.peer.paused, rig.peer.permission_enabled = True, False
+
+        replacement = managed_session(rig)
+        await replacement.start()
+        if when_unplugged == "on-replacement-boot":
+            assert replacement.journal.get(ORDINARY_HOLD)["reason"] == "restricted_introduction"
+            bench.cp, bench.connection = "A", "Unplug"
+            rig.peer.paused, rig.peer.permission_enabled = True, False
+        c, j, g = ManagedController(replacement), replacement.journal, replacement.gateway
+        async with rig.charger(replacement) as charger:
+            test = ChargeRig(rig, replacement, c, charger)
+            assert (await bench.call(charger, "unplugged-offline-replacement", "BootNotification", BOOT))[0] == 3
+            await until(lambda: g.controls.ready and c.native.introduced_epoch == g._charger_epoch)
+            await until(lambda: replacement.runtime.status.vendor_failed_charger_epoch == g._charger_epoch)
+            if when_unplugged == "on-first-owner-poll":
+                assert not c.native.introduction_pending and j.get(ORDINARY_HOLD) == before_unplug
+                bench.cp, bench.connection = "A", "Unplug"
+                rig.peer.paused, rig.peer.permission_enabled = True, False
+            status = await c.tick()
+            assert not status["cloud_connected"] and not status["owner_control_enabled"]
+            assert c.requests.intent() == intent and bench.firmware.effective_limit() == 0 and not sent_stops(test)
+            if unplug_after_crash:
+                hold = j.get(ORDINARY_HOLD)
+                assert (hold["reason"], hold["closure_local"]) == ("unplugged_session_pending", local)
+                assert hold["at_epoch"] > before_unplug["at_epoch"]
+            expire_unplugged_grace(test)
+
+            status = await c.tick()
+            assert not status["cloud_connected"] and not status["owner_control_enabled"]
+            assert c.requests.intent() == intent and bench.firmware.effective_limit() == 0
+            expected_stops = [] if closed_before_boot else [local]
+            assert sent_stops(test) == expected_stops
+            if not closed_before_boot:
+                assert j.active() == local and j.outcomes.accepted_stop(local)
+                await close_session(rig, replacement, charger, local, delivered=False)
+            assert j.outcomes.stop_report_closed(local)
+            queued = j.next_delivery()
+            assert queued is not None and queued.action == "StopTransaction" and queued.transaction == local
+            status = await c.tick()
+            assert not status["owner_control_enabled"] and bench.firmware.effective_limit() == 0
+            assert c.requests.intent() == intent and sent_stops(test) == expected_stops and not starts(rig)
+            bench.vendor_available = True
+            await until(lambda: replacement.runtime.vendor_registered and j.next_delivery() is None)
+            status = await healthy(c)
+            assert status["owner_control_enabled"] and status["station_ceiling_a"] == 6
+            assert c.requests.intent() == intent and sent_stops(test) == expected_stops and not starts(rig)
+            await replacement.close()
+
+
+# Intent: keep an explicit Pause accepted while an offline unplug probe is returning its evidence.
+# Why: a delayed observation from the previous app intent cannot take control from the operator.
+async def test_explicit_pause_supersedes_offline_unplug_probe(
+    tmp_path: Path,
+    tls: tuple[ssl.SSLContext, ssl.SSLContext, Path],
+    unused_tcp_port: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with ready(
+        tmp_path, tls, unused_tcp_port, monkeypatch, native_peer=UnpluggedSessionPeer, bench_type=CatchupBench
+    ) as initial:
+        rig, c = initial.rig, initial.controller
+        bench = rig.bench
+        assert isinstance(bench, CatchupBench)
+        local = await positive_flow(initial, "daily")
+        assert (await healthy(c))["charging_session_open"]
+        intent = c.requests.intent()
+        await c.ordinary.hold("restricted_introduction")
+        await bench.vendor_outage()
+        await crash(initial.session)
+
+        replacement = managed_session(rig)
+        await replacement.start()
+        c, j, g = ManagedController(replacement), replacement.journal, replacement.gateway
+        async with rig.charger(replacement) as charger:
+            test = ChargeRig(rig, replacement, c, charger)
+            assert (await bench.call(charger, "owner-pause-replacement", "BootNotification", BOOT))[0] == 3
+            await until(lambda: g.controls.ready and c.native.introduced_epoch == g._charger_epoch)
+            await until(lambda: replacement.runtime.status.vendor_failed_charger_epoch == g._charger_epoch)
+            hold = j.get(ORDINARY_HOLD)
+            assert hold["reason"] == "restricted_introduction" and c.requests.intent() == intent
+            bench.cp, bench.connection = "A", "Unplug"
+            rig.peer.paused, rig.peer.permission_enabled = True, False
+            observed, resume = asyncio.Event(), asyncio.Event()
+            actual_read = c.native.read_result
+
+            # Delay only the app-intent probe after it has observed the exact unplugged session.
+            async def read_with_pause_gate(**kwargs: Any) -> HandoverEvidence | Pending:
+                result = await actual_read(**kwargs)
+                if kwargs.get("closing_local") == local and not observed.is_set():
+                    assert isinstance(result, HandoverEvidence) and result.unplugged_session_at_zero
+                    observed.set()
+                    await resume.wait()
+                return result
+
+            monkeypatch.setattr(c.native, "read_result", read_with_pause_gate)
+            poll = asyncio.create_task(c.tick())
+            try:
+                await asyncio.wait_for(observed.wait(), 5)
+                c.command(uuid.uuid4().hex, "pause", intent.revision)
+                pause_intent = c.requests.intent()
+                assert pause_intent.mode == "paused" and pause_intent.revision == intent.revision + 1
+            finally:
+                resume.set()
+                await poll
+
+            assert c.requests.intent() == pause_intent and not c.requests.offline_pause_current(pause_intent)
+            assert j.get(ORDINARY_HOLD) == hold and bench.firmware.effective_limit() == 0
+            await asyncio.wait_for(bench.remote_stop.wait(), 5)
+            await close_session(rig, replacement, charger, local, delivered=False)
+            bench.vendor_available = True
+            await until(lambda: replacement.runtime.vendor_registered and j.next_delivery() is None)
+            status = await healthy(c)
+            assert status["local_hold_verified"] and not status["owner_control_enabled"]
+            assert c.requests.intent() == pause_intent and sent_stops(test) == [local] and not starts(rig)
+            await replacement.close()
 
 
 # Intent: verify that a later daily report can start and finish while the original hold remains at zero.

@@ -181,15 +181,7 @@ class NativeReadinessError(SecurityError):
     # A still-open unplugged session can wait only with no offered or measured output.
     @property
     def unplugged_at_zero(self) -> bool:
-        physical = self.native.physical
-        return (
-            physical.cp == "A"
-            and physical.connection == "Unplug"
-            and physical.transaction_open
-            and physical.native_transaction_id is not None
-            and self.native.output_limit_a == 0
-            and all(value == 0 for value in self.native.currents_a + self.native.powers_w)
-        )
+        return self.native.unplugged_session_at_zero
 
 
 # Closed/zero is an operation prerequisite, not proof of a new immutable native contradiction.

@@ -5,6 +5,14 @@ from __future__ import annotations
 from typing import Any
 
 ORDINARY_CLOSURE = "ordinary_session_closure_pending"
+LIFECYCLE_ACKNOWLEDGEMENT = "lifecycle_acknowledgement_pending"
+STOP_OUTCOMES = {
+    "pending": "Charging is on hold while the proxy verifies that {session} closed after unplugging.",
+    "accepted": "The charger accepted Stop for {session}. Charging is on hold while the proxy verifies closure.",
+    "rejected": "The charger rejected Stop for {session}. Charging remains on hold.",
+    "unconfirmed": "The Stop outcome for {session} is unconfirmed. Charging remains on hold.",
+    "joined": "The proxy is following an earlier Stop for {session}. Charging is on hold while it verifies closure.",
+}
 
 REASONS = {
     "fault_latched": "A recorded fault still requires verified reconciliation.",
@@ -32,7 +40,7 @@ REASONS = {
     "cloud_status_pending": "The manufacturer cloud is connected. The proxy is waiting for its next status check.",
     "boot_unverified": "The current charger connection has not completed registration verification.",
     "pause_verification_pending": "Pause is requested; physical zero output has not yet been verified.",
-    "lifecycle_acknowledgement_pending": "A genuine session event is awaiting the manufacturer's acknowledgement.",
+    LIFECYCLE_ACKNOWLEDGEMENT: "A genuine session event is awaiting the manufacturer's acknowledgement.",
     "command_outcome_unknown": "A previously issued command has an unresolved outcome.",
     "status_unavailable": "The proxy could not read all of its current status.",
     "vendor_reply_storage_pending": "The charger answered, and the proxy is saving the reply.",
@@ -307,8 +315,15 @@ def diagnostics(value: Any, *, timeline: bool = False, include_session_id: bool 
         "reporting_errors": number(value.get("reporting_errors")),
     }
     local = value.get("closure_session_id")
-    if include_session_id and ORDINARY_CLOSURE in result["blockers"] and type(local) is int and 0 < local < 2**31:
-        result["closure_session_id"] = local
+    delivery_pending = value.get("closure_delivery_pending") is True and LIFECYCLE_ACKNOWLEDGEMENT in result["blockers"]
+    if delivery_pending:
+        result["closure_delivery_pending"] = True
+    if ORDINARY_CLOSURE in result["blockers"] or delivery_pending:
+        if include_session_id and type(local) is int and 0 < local < 2**31:
+            result["closure_session_id"] = local
+        outcome = label(value.get("closure_stop_outcome"), STOP_OUTCOMES)
+        if outcome is not None:
+            result["closure_stop_outcome"] = outcome
     if timeline:
         events = value.get("timeline")
         result["timeline"] = (
@@ -349,9 +364,20 @@ def explanation(data: dict[str, Any], *, fresh: bool, native_fresh: bool, includ
     fault = detail["original_fault"]["code"] or detail["current_fault"] or primary_fault
     if fault:
         return FAULTS[fault]
-    if ORDINARY_CLOSURE in detail["blockers"] and "closure_session_id" in detail:
-        local = detail["closure_session_id"]
-        return f"Charging is on hold while the proxy verifies that session {local} closed after unplugging."
+    if ORDINARY_CLOSURE in blockers or detail.get("closure_delivery_pending") is True:
+        local = detail.get("closure_session_id")
+        session = f"session {local}" if local is not None else "the previous session"
+        if detail.get("closure_delivery_pending") is True:
+            summary = (
+                f"The charger and proxy verified that {session} is closed and output is 0 A. "
+                "Waiting for iCS to acknowledge the Stop report."
+            )
+        else:
+            outcome = detail.get("closure_stop_outcome", "pending")
+            summary = STOP_OUTCOMES[outcome].format(session=session)
+        if "cloud_disconnected" in blockers:
+            summary += " " + REASONS["cloud_disconnected"]
+        return summary
     authorization = label(data.get("start_authorization"), START_AUTHORIZATION)
     if authorization == "expired_cloud_unavailable" and native_fresh and set(blockers) == {"cloud_disconnected"}:
         return START_AUTHORIZATION[authorization]

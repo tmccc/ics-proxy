@@ -1,6 +1,7 @@
 # Modified for the standalone iCS proxy repository.
 """Diagnostic projections inspect real retained state without acquiring control or manufacturing confirmation."""
 
+import asyncio
 import json
 import sqlite3
 import time
@@ -10,12 +11,16 @@ from types import SimpleNamespace
 import pytest
 
 from ics_proxy_core.engine import trial_handover_evidence
+from ics_proxy_core.engine.command_outcomes import OwnerWire
+from ics_proxy_core.engine.command_processor import CommandPriority
+from ics_proxy_core.engine.control_decisions import StopDecision
 from ics_proxy_core.engine.managed_diagnostics import snapshot
 from ics_proxy_core.engine.managed_native_repair import AUDITS, REVOCATIONS, NativeRepairAudits
 from ics_proxy_core.engine.managed_sources import ORDINARY_HOLD
 from ics_proxy_core.engine.managed_view import health_snapshot, publish_poll, refresh_for_read, with_reporting
 from ics_proxy_core.engine.native_faults import NativeContentError
 from ics_proxy_core.engine.native_http import NativeTransportUnavailableError
+from ics_proxy_core.engine.rpc import _LateReceiver
 from ics_proxy_core.engine.store import fingerprint
 from tests.charge_rig import positive_flow, ready
 from tests.current_rig import adjustable
@@ -25,6 +30,9 @@ from tests.runtime_rig import until
 from tests.test_managed_local_schedule import MIDNIGHT, connection, overnight, status
 from tests.test_managed_local_schedule_cutoff import begin, close
 from tests.test_managed_service_cli import healthy_status
+from tests.test_managed_unplug import UnpluggedSessionPeer, hold_unplugged_session
+from tests.test_managed_vendor_catchup import CatchupBench
+from tests.test_ordinary_recovery import close_session
 from tests.tls_support import tls as tls
 from tools import managed_proxy
 from tools.managed_reporting import Reporting
@@ -203,7 +211,10 @@ async def test_exact_owner_closure_has_a_fresh_lifecycle_blocker(
 
 # Intent: explain the exact mapped session holding app control after unplugging, even without publishable telemetry.
 # Why: the retained wait belongs to one journal session until both sides have confirmed closure.
-async def test_ordinary_unplug_diagnostics_bind_the_current_mapped_session(tmp_path, tls, unused_tcp_port, monkeypatch):
+@pytest.mark.parametrize("reply", ["Accepted", "Rejected"])
+async def test_ordinary_unplug_diagnostics_bind_the_current_mapped_session(
+    tmp_path, tls, unused_tcp_port, monkeypatch, reply
+):
     async with ready(tmp_path, tls, unused_tcp_port, monkeypatch) as test:
         c, rig = test.controller, test.rig
         journal = c.session.journal
@@ -218,10 +229,63 @@ async def test_ordinary_unplug_diagnostics_bind_the_current_mapped_session(tmp_p
         detail = snapshot(c, poll)
         assert "ordinary_session_closure_pending" in detail["blockers"]
         assert detail["closure_session_id"] == local
+        assert detail["closure_stop_outcome"] == "pending"
 
-        saved = journal.get(ORDINARY_HOLD)
+        before_stop = journal.get(ORDINARY_HOLD)
+        boot, ticket, call_id = test.session.gateway.boot_observation, uuid.uuid4().hex, uuid.uuid4().hex
+        assert boot is not None
+        attempt = {"ticket": ticket, "boot": boot, "decision": StopDecision.SEND.value}
+        saved = {**before_stop, "closure_stop": attempt}
+        journal.put(ORDINARY_HOLD, saved)
+        unrelated = OwnerWire(
+            uuid.uuid4().hex, None, ticket, uuid.uuid4().hex, "RemoteStopTransaction", local, None, reply
+        )
+        journal.outcomes.record_owner_wire(unrelated)
+        assert snapshot(c, poll)["closure_stop_outcome"] == "unconfirmed"
+        wire = OwnerWire(call_id, None, ticket, boot, "RemoteStopTransaction", local, None)
+        journal.outcomes.record_owner_wire(wire)
+        assert snapshot(c, poll)["closure_stop_outcome"] == "unconfirmed"
+
+        joined = {
+            "ticket": uuid.uuid4().hex,
+            "boot": boot,
+            "decision": StopDecision.WAIT_FOR_REPORT.value,
+            "predecessor": {"joined": 1, "owner_wire_attempts": [call_id]},
+        }
+        journal.put(ORDINARY_HOLD, {**before_stop, "closure_stop": joined})
+        assert snapshot(c, poll)["closure_stop_outcome"] == "unconfirmed"
+        peer, loop = test.session.gateway.charger, asyncio.get_running_loop()
+
+        # Exercise actual timer deadlines while the status decision still owns its event-loop turn.
+        def retain_window(wire_id, deadline):
+            timer = loop.call_at(deadline, peer._finish_late_receiver, wire_id)
+            peer._late_receivers[wire_id] = _LateReceiver(timer, CommandPriority.RESTRICT, lambda _: None, None)
+
+        try:
+            retain_window(unrelated.wire, loop.time() + 30)
+            assert snapshot(c, poll)["closure_stop_outcome"] == "unconfirmed"
+            retain_window(call_id, loop.time() + 30)
+            assert snapshot(c, poll)["closure_stop_outcome"] == "joined"
+            peer._finish_late_receiver(call_id)
+            retain_window(call_id, loop.time() - 1)
+            assert peer._late_receivers[call_id].timer.when() < loop.time()
+            assert snapshot(c, poll)["closure_stop_outcome"] == "unconfirmed"
+        finally:
+            peer._finish_late_receiver(call_id)
+            peer._finish_late_receiver(unrelated.wire)
+        assert snapshot(c, poll)["closure_stop_outcome"] == "unconfirmed"
+        journal.outcomes.record_owner_reply(wire, [3, call_id, {"status": reply}])
+        assert snapshot(c, poll)["closure_stop_outcome"] == reply.lower()
+
+        journal.put(ORDINARY_HOLD, saved)
+        detail = snapshot(c, poll | {"state": "waiting_for_cloud", "cloud_connected": False})
+        assert detail["closure_stop_outcome"] == reply.lower()
+        assert "cloud_disconnected" in detail["blockers"]
+        assert call_id not in json.dumps(detail) and ticket not in json.dumps(detail) and boot not in json.dumps(detail)
+
         journal.put(ORDINARY_HOLD, {**saved, "start": "unrelated start"})
         assert "closure_session_id" not in snapshot(c, poll)
+        assert "closure_stop_outcome" not in snapshot(c, poll)
         journal.put(ORDINARY_HOLD, saved)
         assert (
             await rig.bench.call(
@@ -234,6 +298,51 @@ async def test_ordinary_unplug_diagnostics_bind_the_current_mapped_session(tmp_p
         assert snapshot(c, poll)["closure_session_id"] == local
         journal.put(ORDINARY_HOLD, {**saved, "revision": c.requests.intent().revision + 1})
         assert "closure_session_id" not in snapshot(c, poll)
+
+
+# Intent: a genuine Stop awaiting iCS is distinct from closure still awaiting independent charger verification.
+# Why: neither the queued Stop nor a stale native reading alone proves the charger is closed at zero.
+@pytest.mark.parametrize("cloud_online", [True, False], ids=["delayed-ack", "offline"])
+async def test_ordinary_unplug_diagnostics_reports_ack_wait_only_after_current_idle_proof(
+    tmp_path, tls, unused_tcp_port, monkeypatch, cloud_online
+):
+    async with ready(
+        tmp_path, tls, unused_tcp_port, monkeypatch, native_peer=UnpluggedSessionPeer, bench_type=CatchupBench
+    ) as test:
+        c, rig, journal = test.controller, test.rig, test.session.journal
+        local = await hold_unplugged_session(test)
+        rig.peer.retained_local = local
+        bench = rig.bench
+        bench.hold_stop = START["timestamp"]
+        if not cloud_online:
+            await bench.vendor_outage()
+            await until(lambda: not test.session.runtime.vendor_registered)
+        try:
+            await close_session(rig, test.session, test.charger, local, delivered=False)
+            if cloud_online:
+                await asyncio.wait_for(bench.stop_waiting.wait(), 8)
+            poll = await c.tick()
+            detail = snapshot(c, poll)
+            assert "ordinary_session_closure_pending" in detail["blockers"]
+            assert "closure_delivery_pending" not in detail
+
+            rig.peer.retained_local = None
+            poll = await c.tick()
+            before = journal.db.total_changes, list(bench.device_calls)
+            detail = snapshot(c, poll)
+            assert detail["closure_delivery_pending"] is True and detail["closure_session_id"] == local
+            assert "ordinary_session_closure_pending" not in detail["blockers"]
+            assert "lifecycle_acknowledgement_pending" in detail["blockers"]
+            assert ("cloud_disconnected" in detail["blockers"]) is not cloud_online
+            assert "closure_delivery_pending" not in snapshot(c, poll, now=c.native.last_verified_at + 6)
+            assert (journal.db.total_changes, bench.device_calls) == before
+        finally:
+            bench.release_stop.set()
+        if cloud_online:
+            await until(lambda: journal.next_delivery() is None)
+            settled = snapshot(c, poll)
+            assert "closure_delivery_pending" not in settled
+            assert "ordinary_session_closure_pending" not in settled["blockers"]
 
 
 # Intent: natural owner closure retains automatic handback while a fresh native read remains unavailable.

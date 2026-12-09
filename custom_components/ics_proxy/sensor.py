@@ -148,12 +148,15 @@ class ProxySensor(ProxyEntity, SensorEntity):
                 mode = "waiting"
             if (
                 mode == "waiting"
-                and data.get("state") == "reconciling"
+                and data.get("state") in ("reconciling", "waiting_for_cloud")
                 and data.get("desired_control") == "app"
                 and self.coordinator.last_update_success
-                and ORDINARY_CLOSURE in diagnostics(data.get("diagnostics")).get("blockers", ())
             ):
-                return "Verifying previous session closure"
+                detail = diagnostics(data.get("diagnostics"))
+                if detail.get("closure_delivery_pending") is True:
+                    return "Awaiting iCS acknowledgement"
+                if ORDINARY_CLOSURE in detail.get("blockers", ()):
+                    return "Verifying previous session closure"
             return CONTROL_MODE_LABELS.get(mode, CONTROL_MODE_LABELS["waiting"])
         if self.key == "last_session_energy":
             return data.get("last_session_energy_kwh")
@@ -251,6 +254,9 @@ class ProxySensor(ProxyEntity, SensorEntity):
                 },
             }
             if fresh:
+                for key in ("closure_stop_outcome", "closure_delivery_pending"):
+                    if key in detail:
+                        attributes["diagnostic_details"][key] = detail[key]
                 # Journal history stays available independently of the charger's live readings.
                 attributes["proxy_sessions"] = self.coordinator.data.get("sessions", [])
                 blocker = label(self.coordinator.data.get("overnight_start_blocker"), OVERNIGHT_START_BLOCKERS)

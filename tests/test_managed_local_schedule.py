@@ -17,6 +17,7 @@ from ics_proxy_core.engine import local_schedule, schedule_clock
 from ics_proxy_core.engine.auth_info import tag_key
 from ics_proxy_core.engine.managed import ManagedController
 from ics_proxy_core.engine.managed_intent import AUTOMATIC_PAUSE_CAUSE, LOCAL_SCHEDULE_OCCURRENCE
+from ics_proxy_core.engine.managed_sources import ORDINARY_HOLD
 from ics_proxy_core.engine.managed_view import refresh_for_read
 from ics_proxy_core.engine.policy import DeniedError
 from tests.current_rig import ChargeRig
@@ -244,6 +245,50 @@ async def test_offline_schedule_starts_with_exact_queued_stop(tmp_path, tls, unu
             assert not test.session.runtime.vendor_registered
             assert j.next_delivery() == queued
             assert j.db.execute("SELECT count(*) FROM outbox").fetchone()[0] == 1
+
+
+# Intent: allow the next overnight owner Start after iCS has acknowledged the previous unplugged session's Stop.
+# Why: a saved app hold must yield to verified offline recovery once its original closing report has settled.
+async def test_acknowledged_unplugged_stop_allows_next_offline_overnight_start(
+    tmp_path, tls, unused_tcp_port, monkeypatch
+):
+    clock = simulate_schedule_clock(monkeypatch)
+    async with managed_bench(
+        tmp_path, tls, unused_tcp_port, native_peer=SchedulePeer, bench_type=CatchupBench, time_zone=ZONE.key
+    ) as rig:
+        rig.prepared.config = replace(rig.prepared.config, owner_start_tag=OWNER_TAG, owner_schedule_timezone=ZONE.key)
+        bench = rig.bench
+        async with connection(rig, "previous-session-online", online=True) as first:
+            c, j = first.controller, first.session.journal
+            await healthy(c)
+            old, start, _, ended = await begin_scheduled_charge(SimpleNamespace(rig=rig, socket=first.charger), 0)
+            await until(lambda: j.vendor_id(old) is not None and j.next_delivery() is None)
+            bench.cp, bench.connection = "A", "Unplug"
+            rig.peer.permission_enabled, rig.peer.paused = False, True
+            assert (await c.tick())["state"] == "reconciling"
+            assert j.get(ORDINARY_HOLD)["closure_local"] == old and bench.firmware.effective_limit() == 0
+
+            stop = {"transactionId": old, "timestamp": ended.isoformat(), "meterStop": start["meterStart"]}
+            assert (await bench.call(first.charger, "acknowledged-unplugged-stop", "StopTransaction", stop))[0] == 3
+            await until(lambda: j.outcomes.stop_report_closed(old) and j.next_delivery() is None)
+            assert c.ordinary.active()
+            await bench.vendor_outage()
+
+        rig.peer.plan_session = None
+        bench.cp, bench.connection = "B", "Plug"
+        async with connection(rig, "offline-boot-after-acknowledged-stop") as replacement:
+            c, j = replacement.controller, replacement.session.journal
+            assert j.outcomes.stop_report_closed(old) and j.next_delivery() is None
+            await status(replacement, lambda view: view.get("local_hold_verified") is True)
+            assert c.requests.offline_pause_current(c.requests.intent())
+            assert not starts(rig) and bench.firmware.effective_limit() == 0
+
+            clock.now = MIDNIGHT
+            await status(replacement, lambda _: bool(starts(rig)))
+            assert [frame[3] for frame in starts(rig)] == [{"connectorId": 1, "idTag": OWNER_TAG}]
+            assert j.get(LOCAL_SCHEDULE_OCCURRENCE)["window"]["starts_at"] == MIDNIGHT
+            assert j.next_delivery() is None and not replacement.session.runtime.vendor_registered
+            assert bench.firmware.effective_limit() == 0 and not bench.remote_stop.is_set()
 
 
 # Intent: a clean automatic outage Pause allows exactly one local session for the saved recurring plan.

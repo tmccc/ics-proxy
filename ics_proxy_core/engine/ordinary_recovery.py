@@ -65,6 +65,26 @@ class OrdinaryRecovery:
         ).fetchone()
         return fingerprint(json.loads(row["start"])) if row is not None else None
 
+    # Match this app intent to the exact mapped Start or the retained closing report after unplug.
+    def held_unplugged_session(self) -> int | None:
+        j = self.c.session.journal
+        hold = j.get(ORDINARY_HOLD, {})
+        local = hold.get("closure_local", hold.get("local"))
+        if (
+            not self.active()
+            or hold.get("reason") != "unplugged_session_pending"
+            or type(local) is not int
+            or not 0 < local < 2**31
+            or j.vendor_id(local) is None
+        ):
+            return None
+        active = j.active()
+        if active is None:
+            return local if j.outcomes.stop_report_closed(local) else None
+        if active == local == hold.get("local") and self.start_digest(local) == hold.get("start"):
+            return local
+        return None
+
     # Apply the shared owner's source proof without changing the ordinary recovery record.
     def source(self, native: HandoverEvidence) -> dict[str, Any] | None:
         return self.c.session.gateway.controls.decisions.schedule.ordinary_source(self, native)
@@ -112,6 +132,32 @@ class OrdinaryRecovery:
     # Retry the journal note under the exact release that already completed, without touching the charger.
     def finish_recovery(self) -> bool:
         return self.c.commands.decide(lambda: self.control.settle_ordinary(self))
+
+    # A mapped session may unplug after the replacement Boot's audit but before an automatic outage Pause.
+    async def prepare_offline_pause(self) -> None:
+        c = self.c
+        probe = c.commands.decide(
+            lambda: self.control.prepare_offline_pause(c, check_unplug=True), priority=CommandPriority.RESTRICT
+        )
+        if probe is None:
+            return
+        local, authority = probe
+        native = await c.native.read_result(closing_local=local)
+        sequence = c.native.last_resolved_read
+
+        # A new intent, Boot, lifecycle or native observation requires its own decision.
+        def complete() -> None:
+            if (
+                c.authority() != authority
+                or c.session.journal.active() != local
+                or c.native.last_resolved_read != sequence
+            ):
+                return
+            if not isinstance(native, Pending):
+                self.control.record_mapped_unplug(c.native, native, c.current.selected())
+            self.control.prepare_offline_pause(c)
+
+        c.commands.decide(complete, priority=CommandPriority.RESTRICT)
 
     # Observe the exact owner hold even without iCS. Only the station ceiling may be reasserted here.
     async def recover_owner_closure(self, local: int) -> Pending | None:
@@ -174,15 +220,15 @@ class OrdinaryRecovery:
 
             # Reuse the shared owner's Stop decision at the point where a send becomes possible.
             def dispatch(_action: str) -> None:
-                decision, _ = g.controls.decisions.session_stop_decision(local, boot, c.native)
+                decision, predecessor = g.controls.decisions.session_stop_decision(local, boot, c.native)
                 if decision is StopDecision.CLOSED:
                     raise RecoveryRequiredError("unplugged Stop has already closed")
                 # Save possible dispatch or the exact predecessor decision before any send.
+                attempt: dict[str, Any] = {"ticket": ticket, "boot": boot, "decision": decision.value}
+                if predecessor:
+                    attempt["predecessor"] = predecessor
                 with j.atomic():
-                    j.put(
-                        ORDINARY_HOLD,
-                        {**hold, "closure_stop": {"ticket": ticket, "boot": boot, "decision": decision.value}},
-                    )
+                    j.put(ORDINARY_HOLD, {**hold, "closure_stop": attempt})
                 if decision is not StopDecision.SEND:
                     raise RecoveryRequiredError("unplugged Stop awaits the preceding exact Stop")
 
@@ -197,22 +243,34 @@ class OrdinaryRecovery:
         except RecoveryRequiredError, UnavailableError, TimeoutError:
             return  # Only independently verified closure can release the hold.
 
-    # Fresh zero/source proof restores only the original intent after any exact closure.
+    # The local zero hold and exact Stop can run before vendor registration. Only app restoration needs it.
     async def recover(self) -> Pending | None:
         c = self.c
         await self.hold("restricted_introduction")
         journal = c.session.journal
+        await self.request_unplugged_stop(journal.active())
+        owner_wait = self.control.held_owner_stop_pending(c)
         active = journal.active()
-        await self.request_unplugged_stop(active)
+        cloud_wait = (
+            Pending(Prerequisite.CLOUD, "ordinary recovery awaits the current cloud connection")
+            if not self.control.cloud_ready(c) and not owner_wait
+            else None
+        )
+        # While offline, discover an unplug or confirm physical closure after the exact Stop report.
+        if cloud_wait is not None:
+            known_unplug = self.held_unplugged_session() is not None
+            needs_native = (
+                known_unplug if active is None else not known_unplug and journal.vendor_id(active) is not None
+            )
+            if not needs_native:
+                return cloud_wait
         closing_local = active if journal.is_owner_session(active) else None
         try:
-            native = await c.native.read_result(
-                owned=self.control.held_owner_stop_pending(c), closing_local=closing_local
-            )
+            native = await c.native.read_result(owned=owner_wait, closing_local=closing_local)
         except NativeReadinessError as error:
             if not error.unplugged_at_zero or not self.closure_gap(error.native):
                 raise
-            return Pending(Prerequisite.LIFECYCLE, "ordinary zero hold awaits exact native closure")
+            return cloud_wait or Pending(Prerequisite.LIFECYCLE, "ordinary zero hold awaits exact native closure")
         if isinstance(native, Pending):
             if (
                 active is not None
@@ -222,7 +280,9 @@ class OrdinaryRecovery:
                 and journal.vendor_id(active) is not None
             ):
                 await self.hold("unplugged_session_pending")
-            return native
+            return cloud_wait or native
+        if cloud_wait is not None:
+            return cloud_wait
         ready = self.control.ordinary_preflight(self, native)
         if isinstance(ready, Pending):
             return ready
