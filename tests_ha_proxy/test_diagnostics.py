@@ -171,6 +171,7 @@ async def test_actual_control_mode_explains_exact_owner_closure(actual_hass, pee
 
 
 # Intent: explain the verified identity of the blocked session without turning the saved hold into a native reading.
+# Why: the local display needs the session ID while stale status and support downloads must omit it.
 async def test_actual_control_mode_identifies_previous_session_awaiting_closure(actual_hass, peer):
     from custom_components.ics_proxy.diagnostics import async_get_config_entry_diagnostics
 

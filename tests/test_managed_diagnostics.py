@@ -202,6 +202,7 @@ async def test_exact_owner_closure_has_a_fresh_lifecycle_blocker(
 
 
 # Intent: explain the exact mapped session holding app control after unplugging, even without publishable telemetry.
+# Why: the retained wait belongs to one journal session until both sides have confirmed closure.
 async def test_ordinary_unplug_diagnostics_bind_the_current_mapped_session(tmp_path, tls, unused_tcp_port, monkeypatch):
     async with ready(tmp_path, tls, unused_tcp_port, monkeypatch) as test:
         c, rig = test.controller, test.rig

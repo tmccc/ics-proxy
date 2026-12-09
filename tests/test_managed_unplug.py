@@ -197,6 +197,7 @@ class UnpluggedSessionPeer(NativeVehiclePeer):
 
     retained_local: int | None = None
 
+    # The connector and the active-session marker can change separately from the OCPP report.
     def native(self, key: str) -> Any:
         value = super().native(key)
         if key == "CONNECTOR":
@@ -206,6 +207,7 @@ class UnpluggedSessionPeer(NativeVehiclePeer):
         return value
 
 
+# Start a real mapped test session and observe the installed zero hold before advancing time.
 async def hold_unplugged_session(test: ChargeRig) -> int:
     local = await positive_flow(test, "daily")
     assert (await healthy(test.controller))["charging_session_open"]
@@ -219,12 +221,14 @@ async def hold_unplugged_session(test: ChargeRig) -> int:
     return local
 
 
+# Backdate only the persisted grace period so the test leaves native freshness checks in place.
 def expire_unplugged_grace(test: ChargeRig) -> None:
     journal = test.session.journal
     hold = journal.get(ORDINARY_HOLD)
     journal.put(ORDINARY_HOLD, {**hold, "at_epoch": time.time() - UNPLUGGED_STOP_GRACE - 1})
 
 
+# Observe exact targets at the device boundary, including attempts the peer might reject.
 def sent_stops(test: ChargeRig) -> list[int]:
     return [frame[3]["transactionId"] for frame in test.rig.bench.device_calls if frame[2] == "RemoteStopTransaction"]
 
@@ -271,7 +275,8 @@ async def test_unplugged_session_automatically_stops_exact_old_session(
         assert journal.fault.read({}) == {} and sent_stops(test) == [local] and not starts(rig)
 
 
-# A newer genuine daily report can start and finish at zero before the older hold is released.
+# Intent: verify that a later daily report can start and finish while the original hold remains at zero.
+# Why: the original closure proof must still permit release when both sessions have closed.
 async def test_unplugged_hold_releases_when_a_newer_daily_has_also_closed(
     tmp_path: Path,
     tls: tuple[ssl.SSLContext, ssl.SSLContext, Path],

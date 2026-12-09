@@ -149,6 +149,7 @@ class OrdinaryRecovery:
             await c.native.read(closing_local=local, stop_only=True)
             sequence = c.native.last_resolved_read
 
+            # A queued command can use only the original hold and this exact fresh charger reading.
             def guard() -> None:
                 if (
                     c.stopping
@@ -171,6 +172,7 @@ class OrdinaryRecovery:
 
             boot, ticket = authority.scope.boot, uuid4().hex
 
+            # Reuse the shared owner's Stop decision at the point where a send becomes possible.
             def dispatch(_action: str) -> None:
                 decision, _ = g.controls.decisions.session_stop_decision(local, boot, c.native)
                 if decision is StopDecision.CLOSED:
