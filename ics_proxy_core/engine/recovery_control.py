@@ -474,7 +474,11 @@ class RecoveryControl:
         if current.get("local") is not None and local is None:
             old = j.db.execute("SELECT stop FROM transactions WHERE local=?", (current["local"],)).fetchone()
             if old is not None and old["stop"] is not None:
-                if current.get("reason") == "unplugged_session_pending" and j.latest_mapped_stop(current["local"]):
+                if (
+                    current.get("reason") == "unplugged_session_pending"
+                    and current.get("closure_local") is None
+                    and j.latest_mapped_stop(current["local"])
+                ):
                     current = {**current, "closure_local": current["local"]}
                 current = {**current, "local": None, "start": None}
         if owner_closure is not None and current.get("owner_closure") != owner_closure:
@@ -740,7 +744,7 @@ class RecoveryControl:
         if ordinary.closure_gap(native) or (unplugged_hold and native.physical.transaction_open):
             return Pending(Prerequisite.LIFECYCLE, "ordinary zero hold awaits exact native closure")
         if unplugged_hold and (closed := hold.get("closure_local")) is not None:
-            if not j.latest_mapped_stop(closed) or local is not None:
+            if not j.outcomes.stop_report_closed(closed):
                 return Pending(Prerequisite.LIFECYCLE, "ordinary zero hold awaits its exact closing report")
             if c.native.stop_zero_refusal(native, local=closed):
                 return Pending(Prerequisite.ZERO_PROOF, "ordinary closure awaits the current station zero")

@@ -26,6 +26,7 @@ from tests.managed_rig import healthy, introduced, managed_bench, managed_sessio
 from tests.prototype_rig import START
 from tests.runtime_rig import until
 from tests.test_native_bounded import IDENTITY, native, spec
+from tests.test_ordinary_recovery import close_session
 from tests.tls_support import tls as tls
 
 
@@ -268,6 +269,44 @@ async def test_unplugged_session_automatically_stops_exact_old_session(
         assert status["owner_control_enabled"] and status["station_ceiling_a"] == 6
         assert not status["charging_session_open"] and c.requests.intent() == intent
         assert journal.fault.read({}) == {} and sent_stops(test) == [local] and not starts(rig)
+
+
+# A newer genuine daily report can start and finish at zero before the older hold is released.
+async def test_unplugged_hold_releases_when_a_newer_daily_has_also_closed(
+    tmp_path: Path,
+    tls: tuple[ssl.SSLContext, ssl.SSLContext, Path],
+    unused_tcp_port: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with ready(tmp_path, tls, unused_tcp_port, monkeypatch, native_peer=UnpluggedSessionPeer) as test:
+        c, rig, journal = test.controller, test.rig, test.session.journal
+        original = await hold_unplugged_session(test)
+        intent = c.requests.intent()
+        rig.bench.cp, rig.bench.connection = "B", "Plug"
+        expire_unplugged_grace(test)
+        await c.tick()
+        assert sent_stops(test) == [original]
+
+        assert isinstance(rig.peer, UnpluggedSessionPeer)
+        rig.peer.retained_local = original
+        await report_actual_stop(test, original)
+        assert not (await c.tick())["owner_control_enabled"]
+        assert journal.get(ORDINARY_HOLD)["local"] is None
+        rig.peer.retained_local = rig.peer.plan_session = None
+
+        later = await positive_flow(test, "daily", call_id="later-daily-start", meter_start=1100)
+        assert journal.get(ORDINARY_HOLD)["local"] == later and later > original
+        assert rig.bench.firmware.effective_limit() == 0
+        await close_session(rig, test.session, test.charger, later)
+        rig.bench.cp, rig.bench.connection = "B", "Plug"
+        rig.peer.plan_session = None
+        assert journal.latest_mapped_stop(later)
+        assert journal.outcomes.stop_report_closed(original)
+
+        status = await healthy(c)
+        assert status["station_ceiling_a"] == 6 and not status["charging_session_open"]
+        assert journal.get(ORDINARY_HOLD)["closure_local"] == original
+        assert c.requests.intent() == intent and sent_stops(test) == [original] and not starts(rig)
 
 
 # Intent: a new process on a fresh charger Boot can settle the same closure without a second automatic Stop.
