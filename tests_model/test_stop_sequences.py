@@ -12,8 +12,8 @@ from tests import conftest as _engine  # noqa: F401 - initialize the standalone 
 from tests import managed_rig as mp
 from tests.charge_rig import ChargeRig, positive_flow
 from tests.managed_rig import ReplyBench
-from tests.model_tls_support import listener_port, tls_for_case
 from tests.model_tls_support import model_tls as model_tls
+from tests.model_tls_support import tls_for_case
 from tests.native_peer_failures import InterruptedNativePeer
 from tests.prototype_rig import START
 from tests.recovery_barriers import returned_to_app, witnessed_native_loss
@@ -33,12 +33,14 @@ def cases():
 # Intent: all ACK/Pause/replacement/observation orders preserve exact Stop evidence and permit a fresh recovery.
 # Why: operator proof alone and an earlier Pause must not become delivery or authorize a later positive release.
 @pytest.mark.parametrize("case", cases(), ids=lambda case: case.identifier)
-async def test_stop_delivery_sequences(tmp_path, model_tls, monkeypatch, capsys, record_property, case):
+async def test_stop_delivery_sequences(
+    tmp_path, model_tls, unused_tcp_port, monkeypatch, capsys, record_property, case
+):
     events, suffix_complete = [], False
     async with mp.managed_bench(
         tmp_path,
         tls_for_case(tmp_path, model_tls),
-        listener_port(),
+        unused_tcp_port,
         bench_type=ReplyBench,
         native_peer=InterruptedNativePeer,
     ) as rig:

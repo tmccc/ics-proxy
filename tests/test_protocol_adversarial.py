@@ -7,8 +7,8 @@ import pytest
 from tests.charge_rig import positive_flow
 from tests.current_rig import adjustable, commissioned
 from tests.managed_rig import healthy
-from tests.model_tls_support import listener_port, tls_for_case
 from tests.model_tls_support import model_tls as model_tls
+from tests.model_tls_support import tls_for_case
 from tests.native_peer_failures import InterruptedNativePeer
 from tests.prototype_rig import START
 from tests_model.test_start_recovery_sequences import close_daily
@@ -16,8 +16,8 @@ from tests_model.test_start_recovery_sequences import close_daily
 
 # Intent: an identifiable bad CALL gets a correlated error and an old status retry cannot replace newer state.
 # Why: neither ordinary peer mistake should close a valid TLS connection or corrupt the current observation.
-async def test_malformed_call_and_status_replay_are_isolated(tmp_path, model_tls, monkeypatch):
-    async with adjustable(tmp_path, tls_for_case(tmp_path, model_tls), listener_port(), monkeypatch) as b:
+async def test_malformed_call_and_status_replay_are_isolated(tmp_path, model_tls, unused_tcp_port, monkeypatch):
+    async with adjustable(tmp_path, tls_for_case(tmp_path, model_tls), unused_tcp_port, monkeypatch) as b:
         peer, charger, j = b.rig.bench, b.charger, b.session.journal
         result = await peer.call(charger, "malformed-call", "Heartbeat", [])
         assert result[:3] == [4, "malformed-call", "FormationViolation"]
@@ -37,10 +37,10 @@ async def test_malformed_call_and_status_replay_are_isolated(tmp_path, model_tls
 )
 @pytest.mark.parametrize("action", ["StartTransaction", "StopTransaction", "StatusNotification", "MeterValues"])
 async def test_wire_timezone_boundary_is_rejected_and_next_lifecycle_works(
-    tmp_path, model_tls, monkeypatch, stamp, action
+    tmp_path, model_tls, unused_tcp_port, monkeypatch, stamp, action
 ):
     async with commissioned(
-        tmp_path, tls_for_case(tmp_path, model_tls), listener_port(), monkeypatch, 6, native_peer=InterruptedNativePeer
+        tmp_path, tls_for_case(tmp_path, model_tls), unused_tcp_port, monkeypatch, 6, native_peer=InterruptedNativePeer
     ) as b:
         local = await positive_flow(b, "daily") if action == "StopTransaction" else None
         await healthy(b.controller)

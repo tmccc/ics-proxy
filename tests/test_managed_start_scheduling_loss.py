@@ -12,8 +12,8 @@ from tests.charge_rig import ChargeRig, positive_flow
 from tests.current_rig import commissioned
 from tests.handover_helpers import crash
 from tests.managed_rig import healthy, introduced, managed_session, starts
-from tests.model_tls_support import listener_port, tls_for_case
 from tests.model_tls_support import model_tls as model_tls
+from tests.model_tls_support import tls_for_case
 from tests.native_peer_failures import InterruptedNativePeer
 from tests_model.test_start_recovery_sequences import close_daily, observe
 
@@ -22,11 +22,13 @@ from tests_model.test_start_recovery_sequences import close_daily, observe
 # Why: marking an attempt before the owned coroutine begins can permanently suppress a later daily's outage zero.
 @pytest.mark.parametrize("action,current", [("start", 6), ("start", 32), ("start_test", 6)])
 @pytest.mark.parametrize("loss", ["scheduled-task", "preparation-write", "retirement-request", "retirement-metadata"])
-async def test_start_preparation_survives_controlled_task_loss(tmp_path, model_tls, monkeypatch, action, current, loss):
+async def test_start_preparation_survives_controlled_task_loss(
+    tmp_path, model_tls, unused_tcp_port, monkeypatch, action, current, loss
+):
     async with commissioned(
         tmp_path,
         tls_for_case(tmp_path, model_tls),
-        listener_port(),
+        unused_tcp_port,
         monkeypatch,
         current,
         native_peer=InterruptedNativePeer,

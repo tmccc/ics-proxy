@@ -29,8 +29,8 @@ from tests.connected_rig import strategy_file
 from tests.current_rig import commissioned
 from tests.handover_helpers import crash
 from tests.managed_rig import CloudReplyPeer
-from tests.model_tls_support import listener_port, tls_for_case
 from tests.model_tls_support import model_tls as model_tls
+from tests.model_tls_support import tls_for_case
 from tests.native_peer_failures import InterruptedNativePeer
 from tests.prototype_rig import START
 from tests.recovery_barriers import returned_to_app, witnessed_native_loss
@@ -343,7 +343,7 @@ async def two_fresh_lifecycles(b, selected, events):
 # Intent: two real storage failures and queued tails require exact new proofs and two later physical recoveries.
 # Why: one repaired head cannot transfer proof or hide a changed refusal on a later real lifecycle.
 @pytest.mark.parametrize("case", storage_fifo_candidates(), ids=lambda c: c.identifier)
-async def test_storage_fifo_sequences(tmp_path, model_tls, monkeypatch, capsys, record_property, case):
+async def test_storage_fifo_sequences(tmp_path, model_tls, unused_tcp_port, monkeypatch, capsys, record_property, case):
     events, failures, suffix_complete = [], 0, False
     queued_pairs_verified = changed_reply_refused = False
     stack = AsyncExitStack()
@@ -351,7 +351,7 @@ async def test_storage_fifo_sequences(tmp_path, model_tls, monkeypatch, capsys, 
         async with commissioned(
             tmp_path,
             tls_for_case(tmp_path, model_tls),
-            listener_port(),
+            unused_tcp_port,
             monkeypatch,
             case.selected,
             cli_route=True,

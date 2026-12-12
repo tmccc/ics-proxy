@@ -14,8 +14,8 @@ from tests import conftest as _engine  # noqa: F401 - initialize the standalone 
 from tests.charge_rig import ChargeRig
 from tests.current_rig import commissioned
 from tests.managed_rig import healthy, starts
-from tests.model_tls_support import listener_port, tls_for_case
 from tests.model_tls_support import model_tls as model_tls
+from tests.model_tls_support import tls_for_case
 from tests.native_peer_failures import InterruptedNativePeer
 from tests.prototype_rig import BOOT
 from tests.recovery_barriers import require_zero_held
@@ -37,12 +37,12 @@ def fresh_zero(calls):
 
 
 # Drive either real reply withholding or a real HTTP503 prefix, then run every declared owner/Boot order.
-async def sequence(tmp_path, model_tls, monkeypatch, record_property, case, family):
+async def sequence(tmp_path, model_tls, unused_tcp_port, monkeypatch, record_property, case, family):
     events, suffix_complete = [], False
     async with commissioned(
         tmp_path,
         tls_for_case(tmp_path, model_tls),
-        listener_port(),
+        unused_tcp_port,
         monkeypatch,
         case.selected,
         native_peer=InterruptedNativePeer,
@@ -142,12 +142,12 @@ async def sequence(tmp_path, model_tls, monkeypatch, record_property, case, fami
 # Intent: all delayed old-proof reply/Boot/Pause orders require new proof and recover two ordinary sessions.
 # Why: an identical Boot can revoke an in-flight proof without changing hardware or authority intent.
 @pytest.mark.parametrize("case", cases(boot_reply_candidates()), ids=lambda case: case.identifier)
-async def test_boot_reply_sequences(tmp_path, model_tls, monkeypatch, record_property, case):
-    await sequence(tmp_path, model_tls, monkeypatch, record_property, case, "boot_reply")
+async def test_boot_reply_sequences(tmp_path, model_tls, unused_tcp_port, monkeypatch, record_property, case):
+    await sequence(tmp_path, model_tls, unused_tcp_port, monkeypatch, record_property, case, "boot_reply")
 
 
 # Intent: all real outage/heal/Boot/Pause orders eventually recover with the selected limit and fresh zero proof.
 # Why: temporary HTTP loss must neither grant positive authority nor strand ordinary introduction forever.
 @pytest.mark.parametrize("case", cases(boot_retry_candidates()), ids=lambda case: case.identifier)
-async def test_boot_retry_sequences(tmp_path, model_tls, monkeypatch, record_property, case):
-    await sequence(tmp_path, model_tls, monkeypatch, record_property, case, "boot_retry")
+async def test_boot_retry_sequences(tmp_path, model_tls, unused_tcp_port, monkeypatch, record_property, case):
+    await sequence(tmp_path, model_tls, unused_tcp_port, monkeypatch, record_property, case, "boot_retry")

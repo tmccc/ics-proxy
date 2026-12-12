@@ -1,13 +1,10 @@
-"""Verified TLS material and per-worker ports for independent real-peer model cases."""
+"""Verified TLS material for independent real-peer model cases."""
 
-import os
 import ssl
 import subprocess
 from dataclasses import dataclass
 
 import pytest
-
-from tests.worker_ports import listener_port_factory
 
 
 # Intent: retain verified TLS while amortizing synthetic RSA generation across a worker's independent cases.
@@ -58,8 +55,3 @@ def tls_for_case(path, material):
     server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server.load_cert_chain(certificate, key)
     return server, ssl.create_default_context(cafile=str(certificate)), certificate
-
-
-# Allocate only inside this worker's checked non-ephemeral pool, then start its sole scenario listener immediately.
-def listener_port():
-    return listener_port_factory(int(os.environ.get("MODEL_WORKER_INDEX", "0")))()

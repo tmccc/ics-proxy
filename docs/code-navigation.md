@@ -82,8 +82,13 @@ lost replies and overlapping Pause.
 Ordinary unplug recovery keeps the existing app/schedule intent and holds the station at zero while the exact
 session or its report remains unsettled. Startup and a replacement Boot can record the unplug from their
 existing verified charger reading. When a failed registration would Pause a mapped open session, the owner
-first checks for an unplug since the Boot audit. After the grace period, the same owner can request Stop
-during an iCS outage and queue the charger's closing report. Once the reports settle, an offline reconnect
+first checks for an unplug since the Boot audit. The 15-second grace uses elapsed host time and survives
+a proxy restart on the same host boot. An old hold without a comparable clock reading gets one fresh
+grace period when the exact session is verified again. If the boot clock is unavailable the owner uses
+its process-local monotonic clock. A saved Stop attempt still prevents a repeat.
+
+After the grace period, the same owner can request Stop during an iCS outage and queue the charger's
+closing report. Once the reports settle, an offline reconnect
 can use the normal automatic outage Pause and separately verify closed zero before admitting a local Start.
 Restoring app/schedule control also requires current iCS registration.
 

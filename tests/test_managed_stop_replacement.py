@@ -20,8 +20,8 @@ from tests.charge_rig import ChargeRig, positive_flow
 from tests.current_rig import adjustable, locally_ready, select
 from tests.handover_helpers import crash
 from tests.managed_rig import ReplyBench
-from tests.model_tls_support import listener_port, tls_for_case
 from tests.model_tls_support import model_tls as model_tls
+from tests.model_tls_support import tls_for_case
 from tests.prototype_rig import BOOT, START
 from tests.runtime_rig import until
 from tests.test_managed_stop_reply_recovery import pause, reconcile, return_after_ack, running
@@ -32,9 +32,9 @@ from tests.test_managed_stop_reply_recovery import pause, reconcile, return_afte
 @pytest.mark.parametrize("connection", [("B", "Plug"), ("A", "Unplug")], ids=["plugged", "unplugged"])
 @pytest.mark.parametrize("accepted", [True, False], ids=["exact-stop-proof", "report-only"])
 async def test_unmapped_stop_replacement_waits_for_native_closure(
-    tmp_path, model_tls, monkeypatch, connection, accepted
+    tmp_path, model_tls, unused_tcp_port, monkeypatch, connection, accepted
 ):
-    async with adjustable(tmp_path, tls_for_case(tmp_path, model_tls), listener_port(), monkeypatch) as t:
+    async with adjustable(tmp_path, tls_for_case(tmp_path, model_tls), unused_tcp_port, monkeypatch) as t:
         c, j, bench = t.controller, t.session.journal, t.rig.bench
         await select(t, 16)
         await until(lambda: j.next_delivery() is None and not t.session.gateway.vendor._pending)
@@ -137,10 +137,10 @@ async def test_unmapped_stop_replacement_waits_for_native_closure(
 @pytest.mark.parametrize("boundary", ["before-tick", "after-tick", "after-pause"])
 @pytest.mark.parametrize("reply", ["invalid-info", "call-error"])
 async def test_stop_rejection_replacement_retains_recovery(
-    tmp_path, model_tls, monkeypatch, capsys, origin, boundary, reply
+    tmp_path, model_tls, unused_tcp_port, monkeypatch, capsys, origin, boundary, reply
 ):
     async with mp.managed_bench(
-        tmp_path, tls_for_case(tmp_path, model_tls), listener_port(), bench_type=ReplyBench
+        tmp_path, tls_for_case(tmp_path, model_tls), unused_tcp_port, bench_type=ReplyBench
     ) as rig:
         async with running(rig, "stop-before-crash", owner_tag="APP_OWNER") as (s, c, sock):
             await mp.healthy(c)
@@ -185,9 +185,9 @@ async def test_stop_rejection_replacement_retains_recovery(
 @pytest.mark.parametrize("answer", ["accepted", "unknown"])
 @pytest.mark.parametrize("replace_process", [False, True])
 async def test_bound_lifecycle_before_start_success_publication(
-    tmp_path, model_tls, monkeypatch, answer, replace_process
+    tmp_path, model_tls, unused_tcp_port, monkeypatch, answer, replace_process
 ):
-    async with mp.managed_bench(tmp_path, tls_for_case(tmp_path, model_tls), listener_port()) as rig:
+    async with mp.managed_bench(tmp_path, tls_for_case(tmp_path, model_tls), unused_tcp_port) as rig:
         identifier, retained = uuid.uuid4().hex, []
         async with running(rig, "held-start-reply", owner_tag="APP_OWNER") as (s, c, sock):
             await mp.healthy(c)
@@ -251,8 +251,8 @@ async def verify_bound_result(rig, s, c, identifier, answer):
 # Intent: journal failure commits neither half of exact closed-session recovery, and a later retry completes both.
 # Why: a recovered command receipt without its matching lifecycle state, or the reverse, can strand later recovery.
 @pytest.mark.parametrize("boundary", ["request", "metadata"])
-async def test_closed_session_retirement_is_atomic(tmp_path, model_tls, monkeypatch, boundary):
-    async with mp.managed_bench(tmp_path, tls_for_case(tmp_path, model_tls), listener_port()) as rig:
+async def test_closed_session_retirement_is_atomic(tmp_path, model_tls, unused_tcp_port, monkeypatch, boundary):
+    async with mp.managed_bench(tmp_path, tls_for_case(tmp_path, model_tls), unused_tcp_port) as rig:
         async with running(rig, "closed-atomic-prefix", owner_tag="APP_OWNER") as (s, c, sock):
             await mp.healthy(c)
             identifier = uuid.uuid4().hex

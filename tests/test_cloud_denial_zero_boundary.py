@@ -11,8 +11,8 @@ from ics_proxy_core.engine.store import RecoveryRequiredError
 from tests import managed_rig as mp
 from tests.cloud_start_helpers import StartReplyBench, two_later_sessions
 from tests.current_rig import commissioned
-from tests.model_tls_support import listener_port, tls_for_case
 from tests.model_tls_support import model_tls as model_tls
+from tests.model_tls_support import tls_for_case
 from tests.native_peer_failures import InterruptedNativePeer
 from tests.prototype_rig import START
 from tests.runtime_rig import until
@@ -61,11 +61,13 @@ class DenialBoundaryBench(StartReplyBench):
 # Why: waiting only for queue drain either races the physical hold or mistakes an unfinished command for proof.
 @pytest.mark.parametrize("selected", [6, 16, 32])
 @pytest.mark.parametrize("denial", ["Blocked", "Expired", "Invalid", "ConcurrentTx"])
-async def test_denied_mapping_precedes_independently_confirmed_zero(tmp_path, model_tls, monkeypatch, selected, denial):
+async def test_denied_mapping_precedes_independently_confirmed_zero(
+    tmp_path, model_tls, unused_tcp_port, monkeypatch, selected, denial
+):
     async with commissioned(
         tmp_path,
         tls_for_case(tmp_path, model_tls),
-        listener_port(),
+        unused_tcp_port,
         monkeypatch,
         selected,
         bench_type=DenialBoundaryBench,

@@ -12,8 +12,8 @@ from ics_proxy_core.engine.managed_api import ManagementServer, ManagementSettin
 from tests.current_rig import commissioned
 from tests.managed_rig import healthy, starts
 from tests.management_peer import TOKEN, call
-from tests.model_tls_support import listener_port, tls_for_case
 from tests.model_tls_support import model_tls as model_tls
+from tests.model_tls_support import tls_for_case
 from tests.native_peer_failures import InterruptedNativePeer
 from tests_model.catalog import input_digest
 from tests_model.current_obligations import require_completed_current, require_transport_summary
@@ -66,14 +66,16 @@ async def choose(socket, b, value):
 # Intent: no pair is sampled away; each intent resets its exact old selection before its target and UUID replay.
 # Why: a reduced recovery suffix cannot stand in for an untested literal frame, pair metadata or same-value receipt.
 @pytest.mark.parametrize("case", current_transport_candidates(), ids=lambda case: case.identifier)
-async def test_current_transport_sequences(tmp_path, model_tls, monkeypatch, record_property, case):
+async def test_current_transport_sequences(
+    tmp_path, model_tls, unused_tcp_port_factory, monkeypatch, record_property, case
+):
     events, complete = [], False
     evidence = dict.fromkeys(EVIDENCE, False)
     try:
         async with commissioned(
             tmp_path,
             tls_for_case(tmp_path, model_tls),
-            listener_port(),
+            unused_tcp_port_factory(),
             monkeypatch,
             case.initial,
             native_peer=InterruptedNativePeer,
@@ -82,7 +84,7 @@ async def test_current_transport_sequences(tmp_path, model_tls, monkeypatch, rec
             plans, configuration = copy.deepcopy(firmware.plans), copy.deepcopy(b.rig.peer.configuration)
             published = {**await healthy(c), "running": True, "certificate_remaining_seconds": 86400}
             api = ManagementServer(
-                ManagementSettings(listener_port(), tmp_path / "unused", TOKEN), c, lambda: published
+                ManagementSettings(unused_tcp_port_factory(), tmp_path / "unused", TOKEN), c, lambda: published
             )
             await api.start()
             try:

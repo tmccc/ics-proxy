@@ -10,8 +10,8 @@ import pytest
 from ics_proxy_core.engine.store import RecoveryRequiredError
 from tests import managed_rig as mp
 from tests.cloud_start_helpers import StartReplyBench
-from tests.model_tls_support import listener_port, tls_for_case
 from tests.model_tls_support import model_tls as model_tls
+from tests.model_tls_support import tls_for_case
 from tests.prototype_rig import START
 from tests.runtime_rig import until
 from tests.test_managed_stop_reply_recovery import running
@@ -22,10 +22,10 @@ from tests.test_managed_stop_reply_recovery import running
 @pytest.mark.parametrize("boundary", ["request", "metadata", "commit"])
 @pytest.mark.parametrize("legacy_metadata", [False, True])
 async def test_live_bound_owner_retirement_keeps_cloud_debt_atomic(
-    tmp_path, model_tls, monkeypatch, boundary, legacy_metadata
+    tmp_path, model_tls, unused_tcp_port, monkeypatch, boundary, legacy_metadata
 ):
     async with mp.managed_bench(
-        tmp_path, tls_for_case(tmp_path, model_tls), listener_port(), bench_type=StartReplyBench
+        tmp_path, tls_for_case(tmp_path, model_tls), unused_tcp_port, bench_type=StartReplyBench
     ) as rig:
         async with running(rig, "atomic-unmapped-owner", owner_tag="APP_OWNER") as (s, c, sock):
             await mp.healthy(c)

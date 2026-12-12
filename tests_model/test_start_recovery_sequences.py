@@ -19,8 +19,8 @@ from tests.charge_rig import ChargeRig, positive_flow
 from tests.current_rig import commissioned
 from tests.handover_helpers import crash
 from tests.managed_rig import healthy, managed_session, starts
-from tests.model_tls_support import listener_port, tls_for_case
 from tests.model_tls_support import model_tls as model_tls
+from tests.model_tls_support import tls_for_case
 from tests.prototype_rig import BOOT, START
 from tests.recovery_barriers import returned_to_app, witnessed_native_loss
 from tests.runtime_rig import until
@@ -96,12 +96,14 @@ async def close_daily(b, local, first, *, timestamp=None, meter_stop=1100):
 # Intent: all causally admitted five-event orders must preserve zero authority and recover the next real daily charge.
 # Why: a refused command must not leave metadata that disables a later session's outage or reconnect protection.
 @pytest.mark.parametrize("case", selected_cases(), ids=lambda case: case.identifier)
-async def test_start_failure_recovery_sequences(tmp_path, model_tls, monkeypatch, record_property, case):
+async def test_start_failure_recovery_sequences(
+    tmp_path, model_tls, unused_tcp_port, monkeypatch, record_property, case
+):
     completed, suffix_complete = [], False
     async with commissioned(
         tmp_path,
         tls_for_case(tmp_path, model_tls),
-        listener_port(),
+        unused_tcp_port,
         monkeypatch,
         case.selected,
         native_peer=BeforeCapFailurePeer,

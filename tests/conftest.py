@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 import pytest
 
@@ -14,9 +14,9 @@ from tests.worker_ports import listener_port_factory
 # Intent: parallel workers reserve planned listeners in disjoint ranges, separate from automatic client ports.
 # Why: bind-and-release ephemeral fixtures can be reused by another worker before the real server is created.
 @pytest.fixture
-def unused_tcp_port_factory(unused_tcp_port_factory: Callable[[], int]) -> Callable[[], int]:
-    worker = os.environ.get("MODEL_WORKER_INDEX")
-    return unused_tcp_port_factory if worker is None else listener_port_factory(int(worker))
+def unused_tcp_port_factory() -> Iterator[Callable[[], int]]:
+    with listener_port_factory(int(os.environ.get("MODEL_WORKER_INDEX", "0"))) as allocate:
+        yield allocate
 
 
 # Intent: a single planned listener shares its fixture's collision-free allocation policy.

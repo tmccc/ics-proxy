@@ -14,8 +14,8 @@ from tests.charge_rig import ChargeRig
 from tests.cloud_start_helpers import StartReplyBench, two_later_sessions
 from tests.current_rig import commissioned
 from tests.handover_helpers import crash
-from tests.model_tls_support import listener_port, tls_for_case
 from tests.model_tls_support import model_tls as model_tls
+from tests.model_tls_support import tls_for_case
 from tests.native_peer_failures import InterruptedNativePeer
 from tests.prototype_rig import BOOT, START
 from tests.recovery_barriers import require_zero_held
@@ -28,13 +28,13 @@ from tests_model.review_cases import cloud_start_candidates
 # Intent: explicit cloud refusal or denied authorization recovers through every closure/Pause/replacement order.
 # Why: an initial zero hold is incomplete coverage unless real Stop delivery and two later sessions also succeed.
 @pytest.mark.parametrize("case", cloud_start_candidates(), ids=lambda case: case.identifier)
-async def test_cloud_start_recovery_sequences(tmp_path, model_tls, monkeypatch, record_property, case):
+async def test_cloud_start_recovery_sequences(tmp_path, model_tls, unused_tcp_port, monkeypatch, record_property, case):
     monkeypatch.setattr(managed_start_delivery, "RETRY_INTERVAL", 0.01)
     events, complete = [], False
     async with commissioned(
         tmp_path,
         tls_for_case(tmp_path, model_tls),
-        listener_port(),
+        unused_tcp_port,
         monkeypatch,
         case.selected,
         owner_tag="APP_OWNER",

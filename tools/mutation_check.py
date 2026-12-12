@@ -10,8 +10,8 @@ missing or too weak. Run it on small pure modules, for example::
     python tools/mutation_check.py ics_proxy_core/frames.py \\
         tests/test_frames.py
 
-Everything after the target is passed to pytest (default: ``tests``). The target file is restored
-afterwards, also on Ctrl+C. A hanging mutant counts as caught (timeout). Some survivors are equivalent
+Everything after the target is passed to pytest (default: ``tests``). Each pytest run uses a private
+copy of the current source. A hanging mutant counts as caught (timeout). Some survivors are equivalent
 mutants (the changed code behaves identically); judge each one by reading the reported line.
 """
 
@@ -110,13 +110,26 @@ def apply_mutant(tree: ast.AST, mutant: Mutant) -> str:
 
 # Run pytest for the chosen tests and report whether all of them passed.
 # A mutant survives only when the tests stay green; a hanging mutant counts as caught.
-def _tests_pass(pytest_args: list[str], *, mutant: Path | None = None) -> bool:
-    command = [sys.executable, "-B", "-m", "pytest", "-q", "-x", "--tb=short", "-p", "no:cacheprovider", *pytest_args]
+def _tests_pass(pytest_args: list[str], *, root: Path | None = None, mutant: Path | None = None) -> bool:
+    root = root or ROOT
+    command = [
+        sys.executable,
+        "-B",
+        "-m",
+        "pytest",
+        "-q",
+        "-x",
+        "--tb=short",
+        "-p",
+        "no:cacheprovider",
+        f"--rootdir={root}",
+        *pytest_args,
+    ]
     try:
         # Equal-sized mutants can share mtime; a fresh cache namespace prevents reading another mutant's bytecode.
         with tempfile.TemporaryDirectory(prefix="mutation-cache-", dir=os.environ.get("TMPDIR")) as cache:
-            env = {**os.environ, "PYTHONPYCACHEPREFIX": cache, "PYTHONDONTWRITEBYTECODE": "1"}
-            result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, timeout=TIMEOUT_SECONDS)
+            env = {**os.environ, "PYTHONPATH": str(root), "PYTHONPYCACHEPREFIX": cache, "PYTHONDONTWRITEBYTECODE": "1"}
+            result = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
         return False  # a hanging mutant is noticed by the tests
     if result.returncode == 0:
@@ -127,27 +140,79 @@ def _tests_pass(pytest_args: list[str], *, mutant: Path | None = None) -> bool:
     if result.returncode == 2 and mutant is not None and re.search(r"^_+ ERROR collecting ", report, re.MULTILINE):
         # A collection failure naming the mutated module proves a real difference from the checked baseline.
         resolved = mutant.resolve()
-        target = re.escape((resolved.relative_to(ROOT) if resolved.is_relative_to(ROOT) else resolved).as_posix())
+        target = re.escape((resolved.relative_to(root) if resolved.is_relative_to(root) else resolved).as_posix())
         if re.search(rf"(?:^|/){target}(?::\d+|\))", report, re.MULTILINE):
             return False
     raise InvalidTestRunError(f"pytest did not execute a usable test run (exit {result.returncode})")
 
 
-# Run every mutant against the tests and yield (mutant, survived).
-# The caller prints progress; the file is always restored, even when interrupted.
+# Take one snapshot of working bytes. Include new Python tests and helpers without copying untracked state.
+def _inputs(target: Path) -> dict[Path, bytes]:
+    if (ROOT / ".git").exists():
+        names = subprocess.check_output(["git", "ls-files", "-z", "--cached"], cwd=ROOT)
+        names += subprocess.check_output(
+            [
+                "git",
+                "ls-files",
+                "-z",
+                "--others",
+                "--exclude-standard",
+                "--",
+                ":(top,glob)test_*.py",
+                "tests*/*.py",
+                "ics_proxy_core/*.py",
+                "custom_components/ics_proxy/*.py",
+                "tools/*.py",
+            ],
+            cwd=ROOT,
+        )
+        paths = {ROOT / os.fsdecode(name) for name in names.split(b"\0") if name}
+    else:
+        # Exported sources and standalone test projects have no Git inventory.
+        paths = {ROOT / "pyproject.toml", *ROOT.glob("*.py"), *ROOT.glob("tests/fixtures/*.sanitized.json")}
+        for package in ("ics_proxy_core", "custom_components", "tools", "tests*"):
+            paths.update(ROOT.glob(f"{package}/**/*.py"))
+    paths.add(target)
+    files = {}
+    for path in paths:
+        if not path.exists():
+            continue
+        if not path.is_file() or path.resolve() != path:
+            raise InvalidTestRunError("mutation inputs must be ordinary project files")
+        files[path.relative_to(ROOT)] = path.read_bytes()
+    return files
+
+
+# Each execution gets the same source bytes except for the one intended change.
 def run(target: Path, pytest_args: list[str]) -> Iterator[tuple[Mutant, bool]]:
-    original = target.read_text()
+    if not target.is_relative_to(ROOT) or target.resolve() != target or target.suffix != ".py" or not target.is_file():
+        raise InvalidTestRunError("choose an ordinary Python file inside the source tree")
+    relative = target.relative_to(ROOT)
+    inputs = _inputs(target)
+    original = inputs[relative]
     tree = ast.parse(original)
-    try:
-        if not _tests_pass(pytest_args):
-            raise InvalidTestRunError("the unmodified test baseline must pass before mutation testing")
-        if target.read_text() != original:
-            raise InvalidTestRunError("the baseline changed the target source")
-        for mutant in find_mutants(tree):
-            target.write_text(apply_mutant(tree, mutant))
-            yield mutant, _tests_pass(pytest_args, mutant=target)
-    finally:
-        target.write_text(original)
+    args = [arg.removeprefix(str(ROOT) + os.sep) for arg in pytest_args]
+
+    def execute(change: bytes | None = None) -> bool:
+        with tempfile.TemporaryDirectory(prefix="mutation-source-", dir=os.environ.get("TMPDIR")) as directory:
+            root = Path(directory)
+            source = root / relative
+            expected = original if change is None else change
+            for name, data in inputs.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(expected if name == relative else data)
+            passed = _tests_pass(args, root=root, mutant=source if change is not None else None)
+            if not source.is_file() or source.read_bytes() != expected:
+                raise InvalidTestRunError("the test run changed the staged target source")
+            if not target.is_file() or target.read_bytes() != original:
+                raise InvalidTestRunError("the working source changed during mutation testing")
+            return passed
+
+    if not execute():
+        raise InvalidTestRunError("the unmodified test baseline must pass before mutation testing")
+    for mutant in find_mutants(tree):
+        yield mutant, execute(apply_mutant(tree, mutant).encode())
 
 
 # Read the target file and the test selection, print the surviving mutants and a summary line.
@@ -157,10 +222,9 @@ def main(argv: list[str] | None = None) -> int:
     if not args:
         print(__doc__)
         return 2
-    # SIGTERM (from `timeout` or a CI cancel) skips `finally` by default, which would leave the mutant on disk.
-    # Turning it into a normal exit lets the target be restored.
+    # Allow temporary directory cleanup on SIGTERM as well as Ctrl+C.
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
-    target = (ROOT / args[0]).resolve()
+    target = (ROOT / args[0]).absolute()
     pytest_args = args[1:] or ["tests"]
     survivors: list[Mutant] = []
     total = 0

@@ -177,14 +177,13 @@ class OrdinaryRecovery:
 
         c, j, g = self.c, self.c.session.journal, self.c.session.gateway
         hold = j.get(ORDINARY_HOLD, {})
-        observed_at = hold.get("at_epoch")
         if (
             local is None
             or hold.get("closure_local") != local
             or hold.get("reason") != "unplugged_session_pending"
             or "closure_stop" in hold
-            or type(observed_at) not in (int, float)
-            or not time.time() - observed_at >= UNPLUGGED_STOP_GRACE
+            or (elapsed := self.control.unplug_elapsed(hold)) is None
+            or elapsed < UNPLUGGED_STOP_GRACE
         ):
             return
         authority = c.authority()

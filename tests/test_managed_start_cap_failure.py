@@ -16,8 +16,8 @@ from tests.charge_rig import ChargeRig, positive_flow
 from tests.current_rig import commissioned
 from tests.handover_helpers import crash
 from tests.managed_rig import healthy, introduced, managed_session, starts
-from tests.model_tls_support import listener_port, tls_for_case
 from tests.model_tls_support import model_tls as model_tls
+from tests.model_tls_support import tls_for_case
 from tests.native_peer_failures import InterruptedNativePeer
 from tests.test_ordinary_recovery import close_session
 
@@ -76,12 +76,12 @@ class BeforeCapFailurePeer(InterruptedNativePeer):
 @pytest.mark.parametrize("failure", ["rejected", "call-error", "503", "eof", "bad-json"])
 @pytest.mark.parametrize("replace", [False, True])
 async def test_positive_cap_failure_recovers_and_supervises_next_daily(
-    tmp_path, model_tls, monkeypatch, current, failure, replace
+    tmp_path, model_tls, unused_tcp_port, monkeypatch, current, failure, replace
 ):
     async with commissioned(
         tmp_path,
         tls_for_case(tmp_path, model_tls),
-        listener_port(),
+        unused_tcp_port,
         monkeypatch,
         current,
         native_peer=BeforeCapFailurePeer,
@@ -157,11 +157,13 @@ async def test_positive_cap_failure_recovers_and_supervises_next_daily(
 # Intent: unavailable native startup exposes no listener, then actual restoration permits fresh introduction/recovery.
 # Why: successful-restart permutation grammars must not credit commands skipped while no real service exists.
 @pytest.mark.parametrize("current", [6, 16, 32])
-async def test_failed_native_startup_recovers_without_premature_controller(tmp_path, model_tls, monkeypatch, current):
+async def test_failed_native_startup_recovers_without_premature_controller(
+    tmp_path, model_tls, unused_tcp_port, monkeypatch, current
+):
     async with commissioned(
         tmp_path,
         tls_for_case(tmp_path, model_tls),
-        listener_port(),
+        unused_tcp_port,
         monkeypatch,
         current,
         native_peer=BeforeCapFailurePeer,

@@ -9,8 +9,8 @@ import pytest
 from tests.charge_rig import ChargeRig, owner_start, positive_flow
 from tests.current_rig import commissioned
 from tests.managed_rig import healthy, introduced, starts
-from tests.model_tls_support import listener_port, tls_for_case
 from tests.model_tls_support import model_tls as model_tls
+from tests.model_tls_support import tls_for_case
 from tests.native_peer_failures import InterruptedNativePeer
 from tests.prototype_rig import START
 from tests.runtime_rig import until
@@ -24,12 +24,12 @@ from tests_model.test_start_recovery_sequences import close_daily, observe
 @pytest.mark.parametrize("closure", ["native", "ledger"])
 @pytest.mark.parametrize("reconnect", [False, True])
 async def test_verified_normal_source_outage_and_closure(
-    tmp_path, model_tls, monkeypatch, current, demand, closure, reconnect
+    tmp_path, model_tls, unused_tcp_port, monkeypatch, current, demand, closure, reconnect
 ):
     async with commissioned(
         tmp_path,
         tls_for_case(tmp_path, model_tls),
-        listener_port(),
+        unused_tcp_port,
         monkeypatch,
         current,
         owner_tag="APP_OWNER",
@@ -81,11 +81,13 @@ async def test_verified_normal_source_outage_and_closure(
 # Intent: lost exact command/source proof or unrelated fault cannot release a held verified normal session.
 # Why: allowing normal sessions into outage supervision must not broaden source attribution or waive uncertainty.
 @pytest.mark.parametrize("changed", ["native-marker", "receipt-request", "request-state", "unrelated-fault"])
-async def test_normal_recovery_requires_unchanged_exact_completed_source(tmp_path, model_tls, monkeypatch, changed):
+async def test_normal_recovery_requires_unchanged_exact_completed_source(
+    tmp_path, model_tls, unused_tcp_port, monkeypatch, changed
+):
     async with commissioned(
         tmp_path,
         tls_for_case(tmp_path, model_tls),
-        listener_port(),
+        unused_tcp_port,
         monkeypatch,
         6,
         owner_tag="APP_OWNER",
@@ -131,11 +133,13 @@ async def test_normal_recovery_requires_unchanged_exact_completed_source(tmp_pat
 # Intent: a closed old normal request cannot veto a later independently proven daily/cloud source between polls.
 # Why: recovery must use the active immutable lifecycle, even before a poll retires old running metadata.
 @pytest.mark.parametrize("source", ["daily", "cloud"])
-async def test_old_normal_source_does_not_block_new_external_session(tmp_path, model_tls, monkeypatch, source):
+async def test_old_normal_source_does_not_block_new_external_session(
+    tmp_path, model_tls, unused_tcp_port, monkeypatch, source
+):
     async with commissioned(
         tmp_path,
         tls_for_case(tmp_path, model_tls),
-        listener_port(),
+        unused_tcp_port,
         monkeypatch,
         6,
         owner_tag="APP_OWNER",

@@ -8,8 +8,8 @@ import pytest
 
 from tests.current_rig import commissioned
 from tests.managed_rig import healthy
-from tests.model_tls_support import listener_port, tls_for_case
 from tests.model_tls_support import model_tls as model_tls
+from tests.model_tls_support import tls_for_case
 from tests.native_peer_failures import InterruptedNativePeer
 from tests_model.catalog import input_digest
 from tests_model.control_helpers import ordinary_recovery
@@ -26,13 +26,13 @@ def selected():
 # Intent: every declared recovery obligation retains both intents and demands through two later sessions/outages.
 # Why: exhaustive literal transport is separate; these131 pairs are a scoped recovery cover, not all-pair equivalence.
 @pytest.mark.parametrize("case", selected(), ids=lambda case: case.identifier)
-async def test_current_domain_sequences(tmp_path, model_tls, monkeypatch, record_property, case):
+async def test_current_domain_sequences(tmp_path, model_tls, unused_tcp_port, monkeypatch, record_property, case):
     events, complete = [], False
     try:
         async with commissioned(
             tmp_path,
             tls_for_case(tmp_path, model_tls),
-            listener_port(),
+            unused_tcp_port,
             monkeypatch,
             case.initial,
             native_peer=InterruptedNativePeer,

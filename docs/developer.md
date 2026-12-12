@@ -58,6 +58,19 @@ and exact Stop evidence across journal rotation. Scheduled cases exercise a cloc
 unavailable cutoff claim, and vendor registration changing during Start rollback. The Home Assistant cases
 check the Stop receipt and reject stale canvas requests at the action and management write boundaries.
 
+For parallel runs use a separate `TMPDIR` per job. The shared port fixtures use `MODEL_WORKER_INDEX`
+(0 through 19, default 0) to select a loopback port range. A fixture holds the matching UDP port until
+teardown so that other jobs using the same fixtures skip its planned TCP listeners. Use `unused_tcp_port`
+for one listener or `unused_tcp_port_factory` for several. An unrelated program can still bind TCP
+between the probe and the server starting.
+
+## Mutation testing
+
+Run `python -B tools/mutation_check.py ics_proxy_core/frames.py tests/test_frames.py` to try individual
+condition changes. The tool snapshots the working files, including local edits, then runs the baseline
+and each change in separate temporary source trees. An edit to the working target invalidates the run
+and remains in the checkout. Use tests that can run without Git metadata or private installation files.
+
 ## Public replay files
 
 The four replay files contain the same sanitized protocol frames already made public in the upstream project.

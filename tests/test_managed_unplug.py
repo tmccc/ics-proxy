@@ -10,10 +10,12 @@ import time
 import uuid
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from ics_proxy_core.engine import ordinary_recovery, recovery_control
 from ics_proxy_core.engine.managed import ManagedController
 from ics_proxy_core.engine.managed_sources import ORDINARY_HOLD
 from ics_proxy_core.engine.ordinary_recovery import UNPLUGGED_STOP_GRACE
@@ -223,16 +225,87 @@ async def hold_unplugged_session(test: ChargeRig, source: str = "daily") -> int:
     return local
 
 
-# Backdate only the persisted grace period so the test leaves native freshness checks in place.
+# Age the existing hold without touching the independent native freshness clocks.
 def expire_unplugged_grace(test: ChargeRig) -> None:
     journal = test.session.journal
     hold = journal.get(ORDINARY_HOLD)
-    journal.put(ORDINARY_HOLD, {**hold, "at_epoch": time.time() - UNPLUGGED_STOP_GRACE - 1})
+    if "unplug_clock" in hold:
+        hold["unplug_clock"]["observed"] -= UNPLUGGED_STOP_GRACE + 1
+    else:
+        hold["at_epoch"] = time.time() - UNPLUGGED_STOP_GRACE - 1
+    journal.put(ORDINARY_HOLD, hold)
 
 
 # Observe exact targets at the device boundary, including attempts the peer might reject.
 def sent_stops(test: ChargeRig) -> list[int]:
     return [frame[3]["transactionId"] for frame in test.rig.bench.device_calls if frame[2] == "RemoteStopTransaction"]
+
+
+# Move only the recovery wall clock. A step cannot shorten the wait or keep the connector held indefinitely.
+@pytest.mark.parametrize("step", [3600, -3600])
+async def test_unplug_grace_tracks_elapsed_time(tmp_path, tls, unused_tcp_port, monkeypatch, step):
+    elapsed = 100.0
+    monkeypatch.setattr(recovery_control, "host_clock_epoch", lambda: "same-host")
+    monkeypatch.setattr(recovery_control, "host_boottime", lambda: elapsed)
+    async with ready(tmp_path, tls, unused_tcp_port, monkeypatch, native_peer=UnpluggedSessionPeer) as test:
+        local = await hold_unplugged_session(test)
+        journal = test.session.journal
+        hold = journal.get(ORDINARY_HOLD)
+        monkeypatch.setattr(ordinary_recovery, "time", SimpleNamespace(time=lambda: time.time() + step))
+        for elapsed in (101.0, 114.999):
+            await test.controller.tick()
+            assert journal.get(ORDINARY_HOLD) == hold
+            assert not sent_stops(test) and test.rig.bench.firmware.effective_limit() == 0
+        for elapsed in (115.0, 116.0):
+            await test.controller.tick()
+            assert sent_stops(test) == [local] and journal.active() == local
+            assert test.rig.bench.firmware.effective_limit() == 0 and not starts(test.rig)
+
+
+# A charger reconnect and a host reboot invalidate different evidence. A legacy hold has no elapsed stamp.
+@pytest.mark.parametrize("clock", ["same", "reboot", "legacy", "unavailable"])
+async def test_unplug_grace_survives_replacement(tmp_path, tls, unused_tcp_port, monkeypatch, clock):
+    epoch, elapsed = "first-host", 100.0
+    monkeypatch.setattr(recovery_control, "host_clock_epoch", lambda: epoch)
+    monkeypatch.setattr(recovery_control, "host_boottime", lambda: elapsed)
+    async with ready(tmp_path, tls, unused_tcp_port, monkeypatch, native_peer=UnpluggedSessionPeer) as initial:
+        rig, j = initial.rig, initial.session.journal
+        local = await hold_unplugged_session(initial)
+        saved = j.get(ORDINARY_HOLD)
+        if clock == "legacy":
+            saved.pop("unplug_clock")
+            saved["at_epoch"] -= 3600
+            j.put(ORDINARY_HOLD, saved)
+        await crash(initial.session)
+        elapsed = 110.0
+        if clock == "reboot":
+            epoch = "new-host"
+        if clock == "unavailable":
+            monkeypatch.setattr(recovery_control, "host_boottime", lambda: None)
+            monkeypatch.setattr(recovery_control, "time", SimpleNamespace(time=time.time, monotonic=lambda: elapsed))
+        replacement = managed_session(rig)
+        await replacement.start()
+        c = ManagedController(replacement)
+        async with rig.charger(replacement) as charger:
+            restarted = ChargeRig(rig, replacement, c, charger)
+            await introduced(rig, replacement, charger, "unplugged-grace-restart")
+            await c.tick()
+            assert not sent_stops(restarted)
+            hold = replacement.journal.get(ORDINARY_HOLD)
+            assert hold["at_epoch"] == saved["at_epoch"] and hold["closure_local"] == local
+            deadline = 115.0 if clock == "same" else 125.0
+            for elapsed in (114.0, deadline - 0.001):
+                await c.tick()
+                assert replacement.journal.get(ORDINARY_HOLD) == hold and not sent_stops(restarted)
+            elapsed = deadline
+            await c.tick()
+            assert sent_stops(restarted) == [local] and rig.bench.firmware.effective_limit() == 0
+            # Restore the native source freshness timebase before verifying the independent release.
+            monkeypatch.setattr(recovery_control, "time", time)
+            await report_actual_stop(restarted, local)
+            rig.peer.plan_session = None
+            assert (await healthy(c))["owner_control_enabled"] and not starts(rig)
+            await replacement.close()
 
 
 # Intent: one exact Stop after the grace period, with or without a subsequent plug-in.
@@ -347,7 +420,9 @@ async def test_unplugged_session_stops_locally_and_waits_for_cloud_delivery(
         await close_session(rig, test.session, test.charger, local, delivered=False)
         queued = j.next_delivery()
         assert queued is not None and (queued.action, queued.transaction, queued.state) == (
-            "StopTransaction", local, "queued"
+            "StopTransaction",
+            local,
+            "queued",
         )
         assert j.outcomes.stop_report_closed(local)
         status = await c.tick()

@@ -207,8 +207,6 @@ def main() -> int:
         work = Path(directory)
         report = work / "results.xml"
         env = {**os.environ, "TMPDIR": directory, "PYTEST_ADDOPTS": "", "PYTEST_PLUGINS": ""}
-        # Keep planned listeners outside the client ephemeral range, as in full qualification.
-        env.setdefault("MODEL_WORKER_INDEX", "0")
         result = subprocess.run(
             [
                 sys.executable,

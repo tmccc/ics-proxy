@@ -26,7 +26,7 @@ from contextlib import ExitStack
 
 
 def test_real_model_fixture_discovery(unused_tcp_port, unused_tcp_port_factory):
-    worker = int(os.environ["MODEL_WORKER_INDEX"])
+    worker = int(os.environ.get("MODEL_WORKER_INDEX", "0"))
     ports = [unused_tcp_port, unused_tcp_port_factory(), unused_tcp_port_factory()]
     lower = 14000 + 500 * worker
     assert len(set(ports)) == 3, ports
@@ -44,7 +44,7 @@ def test_real_model_fixture_discovery(unused_tcp_port, unused_tcp_port_factory):
 
 # Intent: both complete-engine and model-only pytest roots apply actual worker-pool fixtures to model cases.
 # Why: importing a sibling conftest initializes its package but does not register its pytest fixture definitions.
-@pytest.mark.parametrize("worker", [0, 1, 19])
+@pytest.mark.parametrize("worker", [None, 0, 1, 19])
 @pytest.mark.parametrize("roots", [("tests_model",), ("tests", "tests_model")], ids=["model-only", "combined"])
 def test_model_listener_fixtures_apply_under_actual_discovery(tmp_path, worker, roots):
     checkout = tmp_path / "fixture-checkout"
@@ -58,12 +58,13 @@ def test_model_listener_fixtures_apply_under_actual_discovery(tmp_path, worker, 
         **os.environ,
         "TMPDIR": str(tmp_path),
         "PYTHONPATH": str(checkout),
-        "MODEL_WORKER_INDEX": str(worker),
         "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
     }
-    for key in ("SCENARIO_RESULTS", "PYTEST_ADDOPTS", "PYTEST_PLUGINS"):
+    for key in ("SCENARIO_RESULTS", "PYTEST_ADDOPTS", "PYTEST_PLUGINS", "MODEL_WORKER_INDEX"):
         environment.pop(key, None)
+    if worker is not None:
+        environment["MODEL_WORKER_INDEX"] = str(worker)
     result = subprocess.run(
         [
             sys.executable,

@@ -13,8 +13,8 @@ from tests.charge_rig import ChargeRig
 from tests.current_rig import commissioned
 from tests.handover_helpers import crash
 from tests.managed_rig import healthy, introduced, managed_session
-from tests.model_tls_support import listener_port, tls_for_case
 from tests.model_tls_support import model_tls as model_tls
+from tests.model_tls_support import tls_for_case
 from tests_model.catalog import input_digest
 from tests_model.control_cases import current_replacement_candidates
 from tests_model.control_helpers import ordinary_recovery
@@ -30,10 +30,10 @@ def cases():
 # Intent: native-boundary process loss before/after a newer Pause retains only the earlier verified selection.
 # Why: a canceled worker's delayed response cannot confer authority on a replacement process or transport.
 @pytest.mark.parametrize("case", cases(), ids=lambda case: case.identifier)
-async def test_current_replacement_sequences(tmp_path, model_tls, monkeypatch, record_property, case):
+async def test_current_replacement_sequences(tmp_path, model_tls, unused_tcp_port, monkeypatch, record_property, case):
     events, suffix_complete = [], False
     tls = tls_for_case(tmp_path, model_tls)
-    async with commissioned(tmp_path, tls, listener_port(), monkeypatch, case.initial, native_peer=BoundaryPeer) as b:
+    async with commissioned(tmp_path, tls, unused_tcp_port, monkeypatch, case.initial, native_peer=BoundaryPeer) as b:
         c, s, peer = b.controller, b.session, b.rig.peer
         if case.boundary == "paused-native":
             c.command(uuid.uuid4().hex, "pause", c.requests.intent().revision)

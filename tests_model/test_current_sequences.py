@@ -14,8 +14,8 @@ from ics_proxy_core.frames import build_call_error, build_call_result
 from tests import conftest as _engine  # noqa: F401 - initialize the standalone engine before importing it.
 from tests.current_rig import commissioned
 from tests.managed_rig import healthy
-from tests.model_tls_support import listener_port, tls_for_case
 from tests.model_tls_support import model_tls as model_tls
+from tests.model_tls_support import tls_for_case
 from tests.native_peer_failures import InterruptedNativePeer
 from tests.prototype_rig import BOOT
 from tests.recovery_barriers import require_zero_held
@@ -83,12 +83,12 @@ def selected():
 # Intent: every real proof failure and competing event order retains only a confirmed future current selection.
 # Why: an applied profile, stale Boot proof or revoked worker cannot silently become authority to resume charging.
 @pytest.mark.parametrize("case", selected(), ids=lambda case: case.identifier)
-async def test_current_resolution_sequences(tmp_path, model_tls, monkeypatch, record_property, case):
+async def test_current_resolution_sequences(tmp_path, model_tls, unused_tcp_port, monkeypatch, record_property, case):
     events, suffix_complete = [], False
     async with commissioned(
         tmp_path,
         tls_for_case(tmp_path, model_tls),
-        listener_port(),
+        unused_tcp_port,
         monkeypatch,
         case.initial,
         native_peer=BoundaryPeer,

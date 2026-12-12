@@ -8,6 +8,7 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
+from uuid import uuid4
 
 from ..constants import HUB_PROFILE_ID, MANAGED_DEFAULT_CURRENT_A
 from .connection_scope import CloudAttemptScope, control_scope_matches, current_control_scope, current_scope
@@ -22,6 +23,7 @@ from .native_faults import STATION_CEILING_LOST
 from .recovery_contracts import ALLOW, GateDecision, Guard, Pending, Prerequisite
 from .recovery_policy import RecoveryFacts, RecoveryObligation, RecoveryWork
 from .rpc import IntroductionDeferredError, UnavailableError
+from .schedule_clock import host_boottime, host_clock_epoch
 from .security import SecurityError
 from .store import RecoveryRequiredError, fingerprint
 from .trial_allocation import verify_initial_history
@@ -80,6 +82,8 @@ class RecoveryControl:
     def __init__(self, owner: ControlDecisions) -> None:
         self.journal = owner.journal
         self._startup_zero_scope: tuple[int, tuple[int, int | None], str] | None = None
+        self._unplug_host_epoch = host_clock_epoch()
+        self._unplug_fallback_epoch = uuid4().hex
 
     # Registration and a live cloud connection must refer to the current gateway.
     def cloud_ready(self, c: ManagedController) -> bool:
@@ -469,13 +473,44 @@ class RecoveryControl:
             "at_epoch": time.time(),
         }
 
-    # Bind a new unplug observation to the original Start and keep an existing grace window on re-observation.
-    @staticmethod
-    def _bind_mapped_unplug(hold: dict[str, Any], local: int, start: str) -> dict[str, Any]:
-        if hold.get("local") != local or hold.get("start") != start or hold.get("closure_local") is not None:
+    # CLOCK_BOOTTIME survives process replacement and suspend. If unavailable, stick to this owner's clock.
+    def _unplug_clock(self) -> tuple[str, float]:
+        if self._unplug_host_epoch is not None:
+            now = host_boottime()
+            if now is not None:
+                return self._unplug_host_epoch, now
+            self._unplug_host_epoch = None
+        return self._unplug_fallback_epoch, time.monotonic()
+
+    def unplug_elapsed(self, hold: dict[str, Any]) -> float | None:
+        """Compare only observations from the same host boot or the same fallback clock."""
+        epoch, now = self._unplug_clock()
+        clock = hold.get("unplug_clock")
+        if not isinstance(clock, dict) or clock.get("epoch") != epoch:
+            return None
+        observed = clock.get("observed")
+        if not isinstance(observed, (int, float)) or isinstance(observed, bool) or not 0 <= observed <= now:
+            return None
+        return now - observed
+
+    # Start the grace once on the exact mapped unplug, or re-anchor an old record after a host reboot.
+    def _bind_mapped_unplug(self, hold: dict[str, Any], local: int, start: str) -> dict[str, Any]:
+        if hold.get("local") != local or hold.get("start") != start or "closure_stop" in hold:
             return hold
-        at_epoch = hold["at_epoch"] if hold.get("reason") == "unplugged_session_pending" else time.time()
-        return {**hold, "reason": "unplugged_session_pending", "closure_local": local, "at_epoch": at_epoch}
+        if hold.get("closure_local") is not None:
+            if hold["closure_local"] != local or hold.get("reason") != "unplugged_session_pending":
+                return hold
+            if self.unplug_elapsed(hold) is not None:
+                return hold
+        epoch, now = self._unplug_clock()
+        if hold.get("reason") != "unplugged_session_pending":
+            hold = {**hold, "at_epoch": time.time()}
+        return {
+            **hold,
+            "reason": "unplugged_session_pending",
+            "closure_local": local,
+            "unplug_clock": {"epoch": epoch, "observed": now},
+        }
 
     # Maintain the existing hold while its exact pending lifecycle advances.
     def _save_ordinary_hold(
