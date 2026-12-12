@@ -10,12 +10,22 @@ import pytest
 
 from ics_proxy_core.engine.managed import ManagedController
 from ics_proxy_core.engine.recovery_contracts import GateDecision
+from tests.charge_rig import ChargeRig
 from tests.current_rig import adjustable, select
 from tests.handover_helpers import crash
 from tests.managed_rig import healthy, introduced, managed_session, starts
 from tests.native_schedule_support import timer_bench
+from tests.recovery_barriers import completed_control
 from tests.test_managed_current_overlap import interrupted_increase
 from tests.tls_support import tls as tls
+
+
+# A healthy zero hold may precede the cloud acknowledgement. Wait for this exact Return and its 6 A proof.
+async def return_to_previous_selection(test: ChargeRig) -> None:
+    revision = test.controller.requests.intent().revision
+    returning = uuid.uuid4().hex
+    test.controller.command(returning, "app_control", revision)
+    await completed_control(test, returning, mode="app", revision=revision + 1, ceiling=6)
 
 
 # Intent: both a rejected target and a physically applied but unverified target restore the earlier selection.
@@ -73,11 +83,7 @@ async def test_failed_app_current_returns_only_to_previous_selection(
         before = list(test.rig.bench.device_calls)
         assert test.controller.command(identifier, "set_current", 0, current_a=16) == receipt
         assert test.rig.bench.device_calls == before
-        returning = uuid.uuid4().hex
-        test.controller.command(returning, "app_control", test.controller.requests.intent().revision)
-        status = await healthy(test.controller)
-        assert test.controller.requests.receipt(returning)["state"] == "completed"
-        assert status["owner_control_enabled"] and test.rig.bench.firmware.effective_limit() == 6
+        await return_to_previous_selection(test)
         assert test.controller.current.selected() == 6 and not starts(test.rig)
 
 
@@ -152,10 +158,7 @@ async def test_interrupted_idle_app_increase_keeps_previous_selection(
             assert change["previous_a"] == 6 and change["mode"] == "app"
             assert status["local_hold_verified"] and bench.c.requests.intent().mode == "paused"
             assert bench.c.current.selected() == 6 and bench.device.effective_limit() == 0
-            returning = uuid.uuid4().hex
-            bench.c.command(returning, "app_control", bench.c.requests.intent().revision)
-            assert (await healthy(bench.c))["owner_control_enabled"]
-            assert bench.c.requests.receipt(returning)["state"] == "completed"
+            await return_to_previous_selection(ChargeRig(bench.rig, bench.session, bench.c, bench.sock))
             assert bench.device.effective_limit() == 6 and not bench.stops() and not starts(bench.rig)
 
 
@@ -206,9 +209,6 @@ async def test_failed_applied_current_requires_actual_zero_before_return(tmp_pat
         allow_zero = True
         test.controller.command(uuid.uuid4().hex, "pause", test.controller.requests.intent().revision)
         assert (await healthy(test.controller))["local_hold_verified"]
-        returning = uuid.uuid4().hex
-        test.controller.command(returning, "app_control", test.controller.requests.intent().revision)
-        assert (await healthy(test.controller))["owner_control_enabled"]
-        assert test.controller.requests.receipt(returning)["state"] == "completed"
+        await return_to_previous_selection(test)
         assert accepted_limits == [16, 0, 6] and test.rig.bench.firmware.effective_limit() == 6
         assert not starts(test.rig)
