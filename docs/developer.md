@@ -8,8 +8,10 @@ export TMPDIR="$(mktemp -d)"
 python tools/validate.py --quick
 python -B tools/offline_validate.py tests/test_managed_session_stop.py tests/test_native_history_recovery.py
 python -B tools/offline_validate.py tests tests_model
-python -B tools/offline_validate.py tests_discovery
+python -B tools/offline_validate.py tests_discovery --discovery-output "$TMPDIR/discovery"
 ```
+
+Discovery creates its own output directory. For another run, choose a new, unused path under `$TMPDIR`.
 
 | Suite | Purpose | Requirements |
 | --- | --- | --- |

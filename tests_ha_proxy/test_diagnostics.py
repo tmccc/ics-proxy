@@ -406,8 +406,17 @@ async def test_diagnostic_allowlist_reconstructs_nested_data_and_bounds_arrays(a
     from custom_components.ics_proxy.diagnostic_view import diagnostics
 
     value = detail()
+    legacy = diagnostics(value, timeline=True)
+    assert legacy["reporting_dropped_events"] is None and legacy["timeline"][0]["sequence"] is None
+    for bad in (PRIVATE, True, 0.5, -1, 10**1000):
+        value["reporting_dropped_events"] = value["timeline"][0]["sequence"] = bad
+        result = diagnostics(value, timeline=True)
+        assert result["reporting_dropped_events"] is None and result["timeline"][0]["sequence"] is None
+    value["reporting_dropped_events"] = 5
+    value["timeline"][0]["sequence"] = 6
     value.update(timeline=value["timeline"] * 100)
     result = diagnostics(value, timeline=True)
+    assert result["reporting_dropped_events"] == 5 and result["timeline"][0]["sequence"] == 6
     assert len(result["timeline"]) == 20 and PRIVATE not in json.dumps(result)
     result["timeline"][0]["blockers"].clear()
     assert value["timeline"][0]["blockers"] == ["command_outcome_unknown", PRIVATE]

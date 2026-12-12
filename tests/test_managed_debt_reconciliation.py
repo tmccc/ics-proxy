@@ -7,10 +7,16 @@ import sqlite3
 import time
 import uuid
 from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 
-from ics_proxy_core.engine import managed_charging, managed_start_delivery
+from ics_proxy_core.engine import (
+    managed_charging,
+    managed_debt_evidence,
+    managed_delivery_recovery,
+    managed_start_delivery,
+)
 from ics_proxy_core.engine.managed import ManagedController
 from ics_proxy_core.engine.managed_debt_recovery import KEY
 from ics_proxy_core.engine.managed_native_repair import ACK, REVOCATIONS
@@ -36,6 +42,55 @@ from tests.trial_peer import Bench
 from tools import acknowledge_native_history as history_tool
 from tools import reconcile_managed_debt as operator
 from tools import reconcile_managed_delivery as mapping
+
+
+# Intent: both parsers reject malformed timestamps with the evidence error, including during replay.
+# Why: a saved proof may be old, but neither a future nor an unrepresentable time is a valid proof.
+@pytest.mark.parametrize("recent", [True, False])
+@pytest.mark.parametrize("kind", ["storage", "delivery"])
+def test_operator_evidence_verification_time(monkeypatch, kind, recent):
+    now = 10_000.0
+    clock = SimpleNamespace(time=lambda: now)
+    fields = dict.fromkeys(("identity_digest", "spec_digest", "evidence_sha256"), "a" * 64)
+    if kind == "storage":
+        monkeypatch.setattr(managed_debt_evidence, "time", clock)
+        parse = managed_debt_evidence.StorageFaultAttestation.parse
+        fields.update(
+            candidate_digest="b" * 64,
+            fault_digest="c" * 64,
+            diagnostic_digest="d" * 64,
+            command_quiescent=True,
+            fault_origin_independently_verified=True,
+            original_state_independently_verified=True,
+        )
+    else:
+        monkeypatch.setattr(managed_delivery_recovery, "time", clock)
+        parse = managed_delivery_recovery.DeliveryAttestation.parse
+        fields.update(local=1, vendor=2, start_token="e-" + "b" * 32, start_digest="c" * 64, stop_digest="d" * 64)
+    for at in (int(now), now - 3600, now + 2):
+        assert parse(fields | {"verified_at_epoch": at}, recent=recent).verified_at_epoch == at
+    for at in (
+        False,
+        True,
+        "10000",
+        None,
+        0,
+        -1,
+        10**400,
+        -(10**400),
+        float("nan"),
+        float("inf"),
+        -float("inf"),
+        now + 2.001,
+    ):
+        with pytest.raises(SecurityError, match="recent independent verification"):
+            parse(fields | {"verified_at_epoch": at}, recent=recent)
+    old = fields | {"verified_at_epoch": now - 3600.001}
+    if recent:
+        with pytest.raises(SecurityError, match="recent independent verification"):
+            parse(old)
+    else:
+        assert parse(old, recent=False).verified_at_epoch == old["verified_at_epoch"]
 
 
 class ErrorReplyPeer:
@@ -492,6 +547,7 @@ async def test_vendor_error_operator_reconciliation(tmp_path, tls, unused_tcp_po
             {"payload_digest": "0" * 64},
             {"verified_at_epoch": time.time() - 7200},
             {"verified_at_epoch": time.time() + 60},
+            {"verified_at_epoch": 10**400},
         ):
             save_private(path, evidence | changed)
             with pytest.raises((SecurityError, RecoveryRequiredError)):

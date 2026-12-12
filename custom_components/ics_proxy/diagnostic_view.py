@@ -240,6 +240,11 @@ def protocol(value: Any) -> dict[str, Any]:
     return result
 
 
+# Transition sequences and loss counts are optional on older proxies.
+def reporting_count(value: Any, *, minimum: int = 0) -> int | None:
+    return value if type(value) is int and minimum <= value <= 2**53 else None
+
+
 # Timeline entries have their own reconstruction, so nested extra fields cannot bypass the report allowlist.
 def transition(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, dict) or label(value.get("state"), STATES) is None:
@@ -247,6 +252,7 @@ def transition(value: Any) -> dict[str, Any] | None:
     blockers = value.get("blockers")
     return {
         "at_epoch": number(value.get("at_epoch")),
+        "sequence": reporting_count(value.get("sequence"), minimum=1),
         "state": label(value.get("state"), STATES),
         "fault": label(value.get("fault"), FAULTS),
         "phase": label(value.get("phase"), PHASES),
@@ -313,6 +319,7 @@ def diagnostics(value: Any, *, timeline: bool = False, include_session_id: bool 
         },
         "protocol": protocol(value.get("protocol")),
         "reporting_errors": number(value.get("reporting_errors")),
+        "reporting_dropped_events": reporting_count(value.get("reporting_dropped_events")),
     }
     local = value.get("closure_session_id")
     delivery_pending = value.get("closure_delivery_pending") is True and LIFECYCLE_ACKNOWLEDGEMENT in result["blockers"]

@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
-import math
 import re
 import time
 from dataclasses import dataclass
 from typing import Any, Self
 
 from .security import SecurityError
+
+
+# Bound the exact JSON number before arithmetic so even oversized integers fail as invalid evidence.
+def valid_verification_time(value: object, *, now: float, recent: bool) -> bool:
+    if type(value) is not int and type(value) is not float:
+        return False
+    return 0 < value <= now + 2 and (not recent or now - value <= 3600)
 
 
 @dataclass(frozen=True)
@@ -31,14 +37,7 @@ class DebtAttestation:
                 if not isinstance(item, str) or re.fullmatch(r"[a-f0-9]{64}", item) is None:
                     raise SecurityError("operator debt evidence has an invalid digest")
         at = value["verified_at_epoch"]
-        if (
-            type(at) not in (int, float)
-            or not math.isfinite(at)
-            or at <= 0
-            or time.time() - at < -2
-            or recent
-            and time.time() - at > 3600
-        ):
+        if not valid_verification_time(at, now=time.time(), recent=recent):
             raise SecurityError("operator debt evidence needs recent independent verification")
         for key in (
             "command_quiescent",

@@ -1,21 +1,40 @@
 # Modified for the standalone iCS proxy repository.
 """Check when the normal release gate runs and reuses the additional iCS tests."""
 
+import argparse
 import hashlib
 import json
 import os
 import py_compile
+import shlex
 import shutil
 import subprocess
 import sys
 import venv
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from tests_discovery.conftest import pytest_addoption as discovery_options
 from tools import ics_predeployment as checks
 from tools import validate
 from tools.managed_reporting import software
+
+
+# Intent: the documented recovery search supplies a usable destination through the actual discovery options.
+# Why: the release runner has separate arguments and can stay green when the example no longer runs.
+def test_documented_discovery_command(tmp_path):
+    guide = Path(__file__).resolve().parents[1] / "docs/developer.md"
+    (command,) = (line for line in guide.read_text().splitlines() if "offline_validate.py tests_discovery" in line)
+    scratch = tmp_path / "scratch space"
+    scratch.mkdir()
+    args = shlex.split(command.replace("$TMPDIR", str(scratch)))
+    assert args[:4] == ["python", "-B", "tools/offline_validate.py", "tests_discovery"]
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    discovery_options(SimpleNamespace(addoption=parser.add_argument))
+    destination = parser.parse_args(args[4:]).discovery_output
+    assert destination is not None and destination.parent == scratch and not destination.exists()
 
 
 # Commit a tiny source tree so the release gate must select real immutable candidate and predecessor bytes.

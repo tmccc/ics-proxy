@@ -41,6 +41,61 @@ def test_completed_history_requires_stop_delivery_not_just_start_mapping(tmp_pat
         journal.close()
 
 
+# Intent: one read covers only the newest 20 sessions and their own lifecycle evidence, on either schema.
+# Why: scanning the outbox once per mapped row is costly and can mix evidence from different snapshots.
+@pytest.mark.parametrize("owners", [False, True])
+def test_session_history_reads_one_bounded_snapshot(tmp_path: Path, owners: bool) -> None:
+    path = tmp_path / "state.db"
+    with closing(Journal(path, "SYNTHETIC")) as journal, journal.atomic():
+        assert session_history(journal) == []
+        if owners:
+            journal._create_owner_schema()
+        for local in range(1, 26):
+            start = json.dumps({"timestamp": f"start-{local}", "meterStart": 1000, "idTag": "private"})
+            stop = json.dumps({"timestamp": f"stop-{local}", "meterStop": 1000 + local}) if local < 25 else None
+            vendor = {25: 0, 24: None, 19: 23, 12: None}.get(local, 1000 + local)
+            journal.db.execute(
+                "INSERT INTO transactions(local,connector,start,stop,vendor) VALUES(?,1,?,?,?)",
+                (local, start, stop, vendor),
+            )
+        if owners:
+            journal.db.execute("INSERT INTO owner_sessions(local) VALUES(24)")
+        journal.db.executemany(
+            "INSERT INTO outbox(token,action,local,state,payload) VALUES(?,?,?,?,'{}')",
+            [
+                ("a", "StopTransaction", 23, "ambiguous"),
+                ("b", "StopTransaction", 23, "queued"),
+                ("c", "StartTransaction", 21, "rejected"),
+                ("d", "MeterValues", 25, "inflight"),
+                ("e", "StopTransaction", None, "queued"),
+                ("f", "StartTransaction", 5, "queued"),
+            ],
+        )
+        assert ("local_only" in session_history(journal)[1]) is owners
+
+    with closing(Journal(path, "SYNTHETIC")) as journal:
+        statements: list[str] = []
+        journal.db.set_trace_callback(statements.append)
+        history = session_history(journal)
+        journal.db.set_trace_callback(None)
+        assert len(statements) == 1 and not journal.db.in_transaction
+        assert history == [
+            {
+                "started_at": f"start-{local}",
+                "stopped_at": f"stop-{local}" if local < 25 else None,
+                "energy_kwh": local / 1000 if local < 25 else None,
+                **({"local_only": True} if owners and local == 24 else {}),
+                "cloud_acknowledged": local not in (24, 23, 21, 12),
+            }
+            for local in range(25, 5, -1)
+        ]
+        journal.db.execute("DELETE FROM outbox WHERE token='a'")
+        assert session_history(journal) == history
+        journal.db.execute("DELETE FROM outbox WHERE token='b'")
+        history[2]["cloud_acknowledged"] = True
+        assert session_history(journal) == history
+
+
 # Intent: the journal adds owner tables only with the first successful owner-authorized Start.
 # Why: a failed commit must leave the legacy schema and transaction allocation intact for recovery.
 def test_owner_session_schema_follows_committed_start(tmp_path: Path) -> None:
@@ -54,11 +109,13 @@ def test_owner_session_schema_follows_committed_start(tmp_path: Path) -> None:
         # The deferred reference fails COMMIT after the optional schema and session can be read in the transaction.
         def fail_commit(local: int) -> None:
             assert journal.is_owner_session(local)
+            assert session_history(journal)[0]["local_only"] is True
             journal.db.execute("INSERT INTO child VALUES(1)")
 
         with pytest.raises(sqlite3.IntegrityError):
             journal.start("owner-failed", START, fail_commit, owner_authorized=True)
         assert journal.active() is None and not journal.has_unsettled_sessions()
+        assert session_history(journal) == []
         assert not journal.is_owner_session(1001) and journal.unmapped_cloud_sessions().fetchone() is None
         assert {
             row[0] for row in journal.db.execute("SELECT name FROM sqlite_schema WHERE type='table'")

@@ -72,3 +72,10 @@ status is fresh, including when stale charger telemetry makes the Last session e
 The Home Assistant diagnostics download records the client build when this Core process first sets up the
 integration. The `installed_client` fields describe the files on disk when you download diagnostics. Those
 fields can show a newer build after a file-only deployment. Missing build information appears as `null`.
+
+The diagnostics timeline shows up to 20 recent transitions. Each `sequence` number identifies a change
+within the current proxy process. `reporting_errors` counts failed output operations.
+`reporting_dropped_events` counts transitions that fell out of the reporting buffers before the event
+writer could record them. A successful retry can leave the loss count at zero even after many errors.
+These counters reset on restart and describe only the optional diagnostic files. The journal keeps
+charging reports and command receipts separately.

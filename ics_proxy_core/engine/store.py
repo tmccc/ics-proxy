@@ -865,6 +865,18 @@ class Journal:
             and self.db.execute("SELECT 1 FROM owner_sessions WHERE local=?", (local,)).fetchone() is not None
         )
 
+    # One read snapshot covers the recent sessions and their owner and cloud delivery evidence.
+    def recent_sessions(self) -> sqlite3.Cursor:
+        owner = "r.local IN (SELECT local FROM owner_sessions)" if self._has_owner_schema() else "0"
+        return self.db.execute(
+            "WITH recent AS (SELECT local,start,stop,vendor FROM transactions ORDER BY local DESC LIMIT 20) "
+            f"SELECT r.start,r.stop,{owner} AS local_only, "
+            "r.vendor IS NOT NULL AND r.local NOT IN ("
+            "  SELECT local FROM outbox WHERE action IN ('StartTransaction','StopTransaction') "
+            "  AND local IN (SELECT local FROM recent)"
+            ") AS cloud_acknowledged FROM recent r ORDER BY r.local DESC"
+        )
+
     # The optional schema never enters SQL compiled for a journal without owner sessions.
     def _unmapped_cloud_predicate(self) -> str:
         if self._has_owner_schema():

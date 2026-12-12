@@ -171,7 +171,7 @@ def health_snapshot(
 # Only timestamps, energy and completion facts leave the journal; user tags and protocol identifiers stay private.
 def session_history(journal: Journal) -> list[dict[str, Any]]:
     records = []
-    for row in journal.db.execute("SELECT local,start,stop,vendor FROM transactions ORDER BY local DESC LIMIT 20"):
+    for row in journal.recent_sessions():
         start = json.loads(row["start"])
         stop = json.loads(row["stop"]) if row["stop"] else None
         records.append(
@@ -179,12 +179,8 @@ def session_history(journal: Journal) -> list[dict[str, Any]]:
                 "started_at": start.get("timestamp"),
                 "stopped_at": stop.get("timestamp") if stop else None,
                 "energy_kwh": (stop["meterStop"] - start["meterStart"]) / 1000 if stop else None,
-                **({"local_only": True} if journal.is_owner_session(row["local"]) else {}),
-                "cloud_acknowledged": row["vendor"] is not None
-                and not journal.db.execute(
-                    "SELECT 1 FROM outbox WHERE local=? AND action IN ('StartTransaction','StopTransaction') LIMIT 1",
-                    (row["local"],),
-                ).fetchone(),
+                **({"local_only": True} if row["local_only"] else {}),
+                "cloud_acknowledged": bool(row["cloud_acknowledged"]),
             }
         )
     return records
@@ -417,6 +413,7 @@ class ReportDetails:
     software: dict[str, Any]
     timeline: list[dict[str, Any]]
     output_errors: int
+    dropped_events: int
 
 
 # Add the reporting fields in one place for the file and its cached socket projection.
@@ -429,6 +426,7 @@ def with_reporting(status: dict[str, Any], details: ReportDetails) -> dict[str, 
             "timeline": details.timeline,
             "timeline_scope": "current_process",
             "reporting_errors": details.output_errors,
+            "reporting_dropped_events": details.dropped_events,
         },
     }
 
@@ -705,7 +703,9 @@ def refresh_for_read(c: ManagedController, published: dict[str, Any]) -> dict[st
     reported = published.get("diagnostics")
     if isinstance(reported, dict):
         result["diagnostics"] = diagnostic_snapshot(c, result) | {
-            key: reported[key] for key in ("timeline", "timeline_scope", "reporting_errors") if key in reported
+            key: reported[key]
+            for key in ("timeline", "timeline_scope", "reporting_errors", "reporting_dropped_events")
+            if key in reported
         }
     result.pop("native_observed_boottime", None)
     return result

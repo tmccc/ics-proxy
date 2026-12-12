@@ -4,6 +4,7 @@
 import asyncio
 import json
 import sqlite3
+import threading
 import time
 import uuid
 from types import SimpleNamespace
@@ -35,7 +36,7 @@ from tests.test_managed_vendor_catchup import CatchupBench
 from tests.test_ordinary_recovery import close_session
 from tests.tls_support import tls as tls
 from tools import managed_proxy
-from tools.managed_reporting import Reporting
+from tools.managed_reporting import Reporting, ReportWriter
 
 
 # Intent: even an otherwise healthy cached sample cannot hide a retained unbound cloud Start.
@@ -99,6 +100,7 @@ async def test_expiring_certificate_preserves_primary_poll_status(
         now = time.time()
         published = publish_poll(controller, poll, pid=1, started=now, expires=now + 1200, observe=reporting.observe)
         live = refresh_for_read(controller, published)
+        assert live["diagnostics"]["reporting_dropped_events"] == 0
         for status in (published, live, published["diagnostics"]["timeline"][-1]):
             assert (status["state"], status.get("fault")) == expected
         assert not live["healthy"] and "certificate_validity_insufficient" in live["health_blockers"]
@@ -543,6 +545,76 @@ def test_reporting_timeline_is_bounded_and_keeps_phase_changes(tmp_path):
     assert changed["diagnostics"]["original_fault"] == original
     assert changed["diagnostics"]["timeline_scope"] == "current_process"
     assert not Reporting(tmp_path).timeline
+
+
+# Keep the timestamp fixed so even a repeated transition cannot rely on wall-clock identity.
+def revision_report(reporter, revision):
+    status = {"state": "healthy", "control_revision": revision, "checked_at": 10000, "diagnostics": {}}
+    return with_reporting(status, reporter.observe(status))
+
+
+# Intent: count evictions separately from failed writes, even across partial retries and shutdown.
+# Why: a permanently full retry queue used to discard transitions without telling the operator how many.
+def test_reporting_counts_only_lost_transitions(tmp_path):
+    reporter = Reporting(tmp_path)
+    status_path, event_path = tmp_path / "status.json", tmp_path / "events.jsonl"
+    event_path.mkdir()
+    for revision in range(1, 26):
+        report = revision_report(reporter, revision)
+        reporter.write(report, status_path, event_path, managed_proxy.save_private, managed_proxy.event)
+    assert report["diagnostics"]["reporting_errors"] == 25
+    assert json.loads(status_path.read_text())["diagnostics"]["reporting_dropped_events"] == 5
+    assert len(reporter.pending_events) == 20
+    event_path.rmdir()
+
+    def partial_write(path, row):
+        if row["sequence"] == 10:
+            raise OSError("event file unavailable again")
+        managed_proxy.event(path, row)
+
+    unchanged = revision_report(reporter, 25)
+    assert unchanged["diagnostics"]["reporting_dropped_events"] == 5
+    reporter.write(unchanged, status_path, event_path, managed_proxy.save_private, partial_write)
+    assert unchanged["diagnostics"]["reporting_errors"] == 26
+    for snapshot_to_write in (report, {"state": "stopped"}):
+        reporter.write(snapshot_to_write, status_path, event_path, managed_proxy.save_private, managed_proxy.event)
+    assert json.loads(status_path.read_text())["diagnostics"]["reporting_dropped_events"] == 5
+    events = [json.loads(line) for line in event_path.read_text().splitlines()]
+    assert [(row["sequence"], row["control_revision"]) for row in events] == [(i, i) for i in range(6, 26)]
+
+
+# Intent: count only gaps that surviving timelines cannot bridge when the output worker falls behind.
+# Why: snapshots can be discarded while every transition is still available, including during shutdown.
+@pytest.mark.parametrize("last, lost", [(25, 0), (45, 6)])
+async def test_reporting_counts_coalesced_snapshot_gaps(tmp_path, last, lost):
+    reporter = Reporting(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+    events, losses = [], []
+
+    def save(path, status):
+        if not entered.is_set():
+            entered.set()
+            release.wait(5)
+        if "diagnostics" in status:
+            losses.append(status["diagnostics"]["reporting_dropped_events"])
+
+    def write(report):
+        reporter.write(report, tmp_path / "status", tmp_path / "events", save, lambda path, row: events.append(row))
+
+    writer = ReportWriter(write)
+    writer.submit(revision_report(reporter, 1))
+    try:
+        await until(entered.is_set)
+        for revision in range(2, last + 1):
+            writer.submit(revision_report(reporter, revision % 2))
+        closing = asyncio.create_task(writer.close({"state": "stopped"}))
+        await until(lambda: writer.closed)
+    finally:
+        release.set()
+    await closing
+    assert not writer.thread.is_alive() and reporter.output_errors == 0
+    assert losses[0] == 0 and losses[1:] and set(losses[1:]) == {lost}
+    assert [row["sequence"] for row in events] == [1, *range(lost + 2, last + 1)]
 
 
 # Intent: actual file replacement/open failures remain optional, and a later write repairs both diagnostic outputs.

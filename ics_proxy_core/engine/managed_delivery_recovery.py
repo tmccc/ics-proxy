@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import math
 import re
 import time
 from dataclasses import asdict, dataclass
@@ -14,6 +13,7 @@ from ..constants import HUB_PROFILE_ID
 from .control_state import ControlState
 from .events import OBSERVATION_ACTIONS
 from .managed_current import managed_current_ceiling
+from .managed_debt_evidence import valid_verification_time
 from .managed_denial_faults import DELIVERY_MAPPINGS as KEY
 from .managed_denial_faults import operator_for_queued_lifecycle, operator_mapping_members_match
 from .managed_intent import unfinished_owner_requests
@@ -77,14 +77,7 @@ class DeliveryAttestation:
         if not isinstance(value["start_token"], str) or re.fullmatch(r"e-[a-f0-9]{32}", value["start_token"]) is None:
             raise SecurityError("cloud transaction evidence has an invalid Start token")
         at = value["verified_at_epoch"]
-        if (
-            type(at) not in (int, float)
-            or not math.isfinite(at)
-            or at <= 0
-            or time.time() - at < -2
-            or recent
-            and time.time() - at > 3600
-        ):
+        if not valid_verification_time(at, now=time.time(), recent=recent):
             raise SecurityError("cloud transaction evidence needs recent independent verification")
         return cls(**value)
 

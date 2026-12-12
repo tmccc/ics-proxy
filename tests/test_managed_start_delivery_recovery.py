@@ -86,15 +86,15 @@ async def map_unknown_retry(rig, tmp_path, capsys):
     candidate = json.loads(capsys.readouterr().out.splitlines()[-1])["candidate"]
     response = rig.bench.underlying_start_replies[-1]
     path = tmp_path / "mapping-evidence.json"
-    save_private(
-        path,
-        candidate
-        | {
-            "vendor": response[2]["transactionId"],
-            "evidence_sha256": fingerprint(response),
-            "verified_at_epoch": time.time(),
-        },
-    )
+    evidence = candidate | {
+        "vendor": response[2]["transactionId"],
+        "evidence_sha256": fingerprint(response),
+        "verified_at_epoch": time.time(),
+    }
+    save_private(path, evidence | {"verified_at_epoch": 10**400})
+    with pytest.raises(SecurityError, match="recent independent verification"):
+        await mapping.run("reconcile-start", *args, path, port)
+    save_private(path, evidence)
     assert await mapping.run("reconcile-start", *args, path, port) == 0
     return candidate
 

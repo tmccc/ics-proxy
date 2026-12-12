@@ -55,8 +55,10 @@ class Reporting:
         self.software = software(root)
         self.timeline: deque[dict[str, Any]] = deque(maxlen=20)
         self.previous: str | None = None
+        self.sequence = 0
         self.pending_events: deque[dict[str, Any]] = deque(maxlen=20)
-        self.last_queued_event: dict[str, Any] | None = None
+        self.last_queued_sequence = 0
+        self.dropped_events = 0
         self.output_errors = 0
 
     # Ages and ordinary protocol counters do not create a repeated transition every five-second poll.
@@ -112,11 +114,24 @@ class Reporting:
         }
         signature = json.dumps(transition, sort_keys=True)
         if signature != self.previous:
-            self.timeline.append({"at_epoch": status.get("checked_at"), **transition})
+            self.sequence += 1
+            self.timeline.append({"sequence": self.sequence, "at_epoch": status.get("checked_at"), **transition})
             self.previous = signature
-        return ReportDetails(dict(self.software), list(self.timeline), self.output_errors)
+        return ReportDetails(dict(self.software), list(self.timeline), self.output_errors, self.dropped_events)
 
-    # Only the output owner writes files. Its signature comes from this report, rather than the latest live poll.
+    # Only the writer advances this cursor. Overlapping snapshots can recover skipped polls until the timeline rolls.
+    def _queue_events(self, timeline: list[dict[str, Any]]) -> None:
+        for transition in timeline:
+            sequence = transition["sequence"]
+            if sequence <= self.last_queued_sequence:
+                continue
+            self.dropped_events += sequence - self.last_queued_sequence - 1
+            if len(self.pending_events) == self.pending_events.maxlen:
+                self.dropped_events += 1  # The append evicts an event still waiting for the output file.
+            self.pending_events.append(transition)
+            self.last_queued_sequence = sequence
+
+    # The writer publishes the loss count from this snapshot even if the producer has already polled again.
     def write(
         self,
         status: dict[str, Any],
@@ -126,16 +141,13 @@ class Reporting:
         event: Callable[[Path, dict[str, Any]], None],
     ) -> bool:
         diagnostics = status.get("diagnostics")
+        if diagnostics is None and self.dropped_events and status.get("state") == "stopped":
+            # Retain loss evidence without presenting the last live diagnostics as current at shutdown.
+            diagnostics = status["diagnostics"] = {"schema_version": 1, "available": False}
         if diagnostics is not None:
+            self._queue_events(diagnostics.get("timeline", []))
             diagnostics["reporting_errors"] = self.output_errors
-            timeline = diagnostics.get("timeline", [])
-            if timeline:
-                first_new = 0
-                for index, transition in enumerate(timeline):
-                    if transition == self.last_queued_event:
-                        first_new = index + 1
-                self.pending_events.extend(timeline[first_new:])
-                self.last_queued_event = timeline[-1]
+            diagnostics["reporting_dropped_events"] = self.dropped_events
         try:
             save(status_path, status)
         except OSError, SecurityError:
