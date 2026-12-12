@@ -109,6 +109,7 @@ def schedule_window(native: HandoverEvidence, expected_digest: str, timezone: st
         zone = ZoneInfo(timezone)
         local = datetime.fromtimestamp(now, zone)
         today = local.date()
+        starts_at: float | None
         if minute == _EVENING_START:
             # Use the same pair of civil dates either side of midnight, including on a clock-change night.
             evening = today if local.time() >= time(23, 30) else today - timedelta(days=1)
