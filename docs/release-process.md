@@ -117,14 +117,14 @@ Resolve interrupted vendor authorization checks on the build that recorded them 
 ## Qualify the overnight outage schedule
 
 Automatic Starts during an iCS outage use the site's
-[opt-in configuration](commissioning.md#the-midnight-schedule-during-a-vendor-outage). A timer acknowledgement
-records the charger's acceptance of the timer for the exact transaction. A proxy-issued Stop at 06:00 verifies
+[opt-in configuration](commissioning.md#the-overnight-schedule-during-a-vendor-outage). A timer acknowledgement
+records the charger's acceptance of the timer for the exact transaction. A proxy-issued Stop at the scheduled end verifies
 cutoff with the proxy available. An offline cutoff trial observes the charger's timer execution directly.
 
 To verify cutoff at the agreed site current, record that the physical charger reported the new session while
 the proxy held its offer at 0 A. Retain the charger timer acknowledgement before the proxy offered positive
 current. Record that the vehicle still requested current before the deadline and that the proxy was unavailable
-across 06:00. Use charger-side readings to verify that the same session ended and output reached zero before the
+across the commissioned cutoff (05:30 or 06:00). Use charger-side readings to verify that the same session ended and output reached zero before the
 proxy returned.
 After reconnecting, check that the proxy does not start another session for that window. Retain the redacted
 evidence with the source commit and firmware version. The clock cases cover an unsynchronized host after

@@ -22,7 +22,7 @@ from ics_proxy_core.engine.managed_view import refresh_for_read
 from ics_proxy_core.engine.native_http import NativeTransportUnavailableError
 from ics_proxy_core.engine.recovery_contracts import Pending
 from tests.managed_rig import healthy, introduced, managed_bench, starts
-from tests.native_schedule_support import ZONE, SchedulePeer
+from tests.native_schedule_support import ORIGINAL_PLAN, ZONE, SchedulePeer
 from tests.prototype_rig import BOOT, START
 from tests.runtime_rig import until
 from tests.test_managed_local_schedule import (
@@ -39,11 +39,11 @@ from tests.tls_support import tls as tls
 
 
 # Issue a real scheduled Start and leave the independent simulated charger drawing power.
-async def begin(test, clock, *, charger_cutoff=False):
+async def begin(test, clock, *, charger_cutoff=False, start=MIDNIGHT):
     c, rig = test.controller, test.rig
     peer, bench = rig.peer, rig.bench
     await status(test, lambda value: value.get("local_hold_verified") is True)
-    clock.now = MIDNIGHT
+    clock.now = start
     await status(test, lambda value: bool(starts(rig)))
     if not charger_cutoff:
         await c.charging.settle()
@@ -103,6 +103,65 @@ async def hold_during_native_outage(c, monkeypatch):
         outage.setattr(c.native, "observe", unavailable)
         for _ in range(3):
             await c.tick()
+
+
+# Intent: verify a commissioned 23:30 Start, independent timer, midnight continuity and 05:30 Stop.
+# Why: an outage spanning two dates needs one owner, one transaction and a timer for that transaction.
+async def test_evening_outage_has_one_start_and_exact_morning_stop(tmp_path, tls, unused_tcp_port, monkeypatch):
+    monkeypatch.setitem(ORIGINAL_PLAN, "startTime", 1410)
+    start = datetime(2026, 11, 24, 23, 30, tzinfo=ZONE).timestamp()
+    end = datetime(2026, 11, 25, 5, 30, tzinfo=ZONE).timestamp()
+    async with overnight(tmp_path, tls, unused_tcp_port, monkeypatch, charger_cutoff=True) as (rig, clock):
+        clock.step_wall(start - 1)
+        async with connection(rig, "evening-outage") as test:
+            c, j, bench = test.controller, test.session.journal, rig.bench
+            await status(test, lambda value: value.get("local_hold_verified") is True)
+            assert not starts(rig)
+            local, meter = await begin(test, clock, charger_cutoff=True, start=start)
+            occurrence = j.get(LOCAL_SCHEDULE_OCCURRENCE)
+            proof = occurrence["charger_cutoff_armed"]
+            assert proof["local"] == local and proof["stop_at"] == end - 1
+            for moment in (MIDNIGHT, end - 1):
+                clock.now = moment
+                await c.tick()
+                assert len(starts(rig)) == 1 and not stops(bench)
+                assert j.get(LOCAL_SCHEDULE_OCCURRENCE)["request"] == occurrence["request"]
+            clock.now = end
+            await c.tick()
+            assert bench.firmware.effective_limit() == 0 and stops(bench) == [{"transactionId": local}]
+            await close(test, clock, local, meter)
+            await status(test, lambda value: value.get("local_hold_verified") is True)
+            assert j.active() is None
+        clock.step_wall(MIDNIGHT + 60)
+        async with connection(rig, "reconnect-after-evening-stop") as replacement:
+            await status(replacement, lambda value: value.get("local_hold_verified") is True)
+            assert len(starts(rig)) == 1
+
+
+# Intent: leave a 23:30 occurrence spent if charging finishes before midnight during an outage.
+# Why: a newly idle vehicle must not trigger a second automatic charge when the calendar date changes.
+async def test_evening_charge_completed_before_midnight_stays_spent(tmp_path, tls, unused_tcp_port, monkeypatch):
+    monkeypatch.setitem(ORIGINAL_PLAN, "startTime", 1410)
+    start = MIDNIGHT - 30 * 60
+    async with overnight(tmp_path, tls, unused_tcp_port, monkeypatch, charger_cutoff=True) as (rig, clock):
+        clock.step_wall(start - 1)
+        async with connection(rig, "early-evening-close") as test:
+            local, meter = await begin(test, clock, charger_cutoff=True, start=start)
+            clock.now = start + 60
+            await close(test, clock, local, meter)
+            rig.bench.cp, rig.bench.connection = "B", "Plug"
+            await status(test, lambda value: value.get("normal_start_ready") is True)
+            assert test.session.journal.get(LOCAL_SCHEDULE_OCCURRENCE)["native_closed"] is True
+            clock.now = MIDNIGHT
+            await test.controller.tick()
+            assert len(starts(rig)) == 1
+        async with connection(rig, "new-date-same-window") as replacement:
+            await status(replacement, lambda value: value.get("local_hold_verified") is True)
+            clock.now = MIDNIGHT + 60
+            await replacement.controller.tick()
+            assert len(starts(rig)) == 1
+            clock.now = start + 24 * 3600
+            await status(replacement, lambda _: len(starts(rig)) == 2)
 
 
 # Intent: at 06:00 the proxy restricts the exact local session and waits for its separate closure.

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Support a commissioned daily 23:30–05:30 plan during an iCS outage. Keep one occurrence across midnight
+  and retain support for the existing 00:00–06:00 plan.
+
 ## 0.3.0-rc12
 
 - Measure the unplug grace period by elapsed time so a clock adjustment cannot trigger early session closure.

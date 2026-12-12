@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -22,12 +22,12 @@ _DAILY_PLAN = {
     "eco": "Fast",
     "kindType": "Recurring",
     "recurring": 127,
-    "startTime": 0,
     "stopModel": "Duration",
     "stopValue": 360,
     "maxEnergy": 0,
 }
-_PLAN_FIELDS = _DAILY_PLAN.keys() | {"planId", "idTag", "validTime", "limitCurrent"}
+_PLAN_FIELDS = _DAILY_PLAN.keys() | {"planId", "idTag", "validTime", "limitCurrent", "startTime"}
+_EVENING_START = 23 * 60 + 30
 
 
 @dataclass(frozen=True)
@@ -82,7 +82,7 @@ def _start_of_day(day: date, zone: ZoneInfo) -> float | None:
 
 
 def schedule_window(native: HandoverEvidence, expected_digest: str, timezone: str, now: float) -> ScheduleWindow | None:
-    """Recognize a single intact daily plan during the half-open local midnight–06:00 window."""
+    """Recognize the commissioned daily 00:00–06:00 or 23:30–05:30 window in local time."""
     schedule = native.saved_schedule
     if not isinstance(schedule, dict) or native.saved_schedule_digest != expected_digest:
         return None
@@ -94,6 +94,9 @@ def schedule_window(native: HandoverEvidence, expected_digest: str, timezone: st
         type(plan[field]) is not type(value) or plan[field] != value for field, value in _DAILY_PLAN.items()
     ):
         return None
+    minute = plan["startTime"]
+    if type(minute) is not int or minute not in (0, _EVENING_START):
+        return None
     tag = plan["idTag"]
     if not isinstance(tag, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,20}", tag) is None:
         return None
@@ -104,11 +107,21 @@ def schedule_window(native: HandoverEvidence, expected_digest: str, timezone: st
         limit_a = integer(plan["limitCurrent"], 60, 320) / 10
         utc_time(plan["validTime"])
         zone = ZoneInfo(timezone)
-        today = datetime.fromtimestamp(now, zone).date()
-        starts_at = _start_of_day(today, zone)
-        end = datetime.combine(today, time(6), zone)
+        local = datetime.fromtimestamp(now, zone)
+        today = local.date()
+        if minute == _EVENING_START:
+            # Use the same pair of civil dates either side of midnight, including on a clock-change night.
+            evening = today if local.time() >= time(23, 30) else today - timedelta(days=1)
+            start = datetime.combine(evening, time(23, 30), zone)
+            starts_at = start.timestamp()
+            if datetime.fromtimestamp(starts_at, zone) != start:
+                return None
+            end = datetime.combine(evening + timedelta(days=1), time(5, 30), zone)
+        else:
+            starts_at = _start_of_day(today, zone)
+            end = datetime.combine(today, time(6), zone)
         ends_at = end.timestamp()
-        # Preserve the exact civil cutoff. A nonexistent 06:00 cannot authorize an occurrence.
+        # A nonexistent civil cutoff cannot authorize an occurrence.
         if starts_at is None or datetime.fromtimestamp(ends_at, zone) != end:
             return None
     except OSError, OverflowError, RecursionError, TypeError, ValueError, ZoneInfoNotFoundError:

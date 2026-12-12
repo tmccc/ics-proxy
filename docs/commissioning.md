@@ -117,13 +117,18 @@ These sessions do not appear in the iCS app, because iCS did not authorize them.
 the service. A downgrade involving locally authorized sessions needs a rehearsed build and journal pair that
 supports those records.
 
-### The midnight schedule during a vendor outage
+### The overnight schedule during a vendor outage
 
 To opt in to automatic overnight Starts during an iCS outage, set `owner_schedule_timezone` to an IANA time
 zone such as `Europe/London` in the private service configuration, alongside the dedicated `owner_start_tag`.
-The proxy recognizes a single commissioned daily midnight-to-06:00 plan, using local civil time. If a clock
-change skips midnight, the window opens at the first real instant of that date. A repeated midnight is part of
-one window. The 06:00 cutoff stays fixed, and a day without a valid 06:00 has no automatic Start window.
+The proxy recognizes one commissioned daily Fast plan with a 360-minute duration. The supported local times
+are 00:00–06:00 and 23:30–05:30. The latter starts on the preceding evening and remains one occurrence across
+midnight, including after a restart. The local fallback uses civil endpoints, so a clock change can shorten or
+extend the elapsed time. Verify the charger's own duration behaviour separately on clock-change nights.
+If a clock change skips a midnight start, the window opens at the first real instant of that date. A repeated
+midnight belongs to one window. A missing 23:30 start or a missing civil cutoff prevents automatic Start.
+The charger plan must still match the full commissioning fingerprint. Changing the timezone or upgrading the
+software does not edit the charger schedule.
 
 The proxy checks Linux kernel NTP synchronization at admission and immediately before sending Start. An unavailable
 or unsynchronized clock blocks a new automatic Start. When the host loses its time sources, Linux can keep reporting

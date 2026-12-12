@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import ssl
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -88,6 +88,26 @@ def test_commissioned_window_uses_civil_endpoints(month: int, day: int, elapsed_
     assert schedule_window(native, native.saved_schedule_digest, ZONE.key, ends_at) is None
 
 
+# Intent: recognize one exact 23:30 to 05:30 occurrence across midnight, year boundaries and UK clock changes.
+# Why: the timer and duplicate-Start check must use the same end instant even on a five- or seven-hour night.
+@pytest.mark.parametrize(
+    ("morning", "hours"), [((2027, 1, 1), 6), ((2026, 3, 29), 5), ((2026, 10, 25), 7), ((2026, 7, 1), 6)]
+)
+def test_evening_plan_keeps_one_civil_window(morning: tuple[int, int, int], hours: int) -> None:
+    native = evidence(ORIGINAL_PLAN | {"startTime": 1410})
+    midnight = datetime(*morning, tzinfo=ZONE)
+    start = (midnight - timedelta(minutes=30)).timestamp()
+    end = midnight.replace(hour=5, minute=30).timestamp()
+    assert end - start == hours * 3600
+    window = schedule_window(native, native.saved_schedule_digest, ZONE.key, start)
+    assert window is not None and (window.starts_at, window.ends_at) == (start, end)
+    for stamp in (start - 0.01, end, end + 60):
+        assert schedule_window(native, native.saved_schedule_digest, ZONE.key, stamp) is None
+    for stamp in (midnight.timestamp(), start + 7200, start + 10800, end - 0.01):
+        assert schedule_window(native, native.saved_schedule_digest, ZONE.key, stamp) == window
+    assert schedule_window(native, evidence(ORIGINAL_PLAN).saved_schedule_digest, ZONE.key, start) is None
+
+
 # Intent: open a shortened occurrence at the first real instant of a day whose midnight was skipped.
 # Why: projecting midnight through the gap can overshoot when the clock jumps from the previous evening.
 @pytest.mark.parametrize(
@@ -151,6 +171,10 @@ def test_skipped_cutoff_keeps_schedule_unavailable() -> None:
     [
         {"ConnectorId": True},
         {"startTime": 1},
+        {"startTime": False},
+        {"startTime": 1410.0},
+        {"startTime": 1411},
+        {"startTime": 1410, "stopValue": 361},
         {"stopModel": "Full"},
         {"stopValue": 359},
         {"kindType": "Relative"},
