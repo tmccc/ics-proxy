@@ -155,6 +155,7 @@ def test_observations_and_stop_waits(tmp_path, local, state, can_wait):
 # Intent: do not read session evidence for an empty queue, but propagate errors once there is work.
 # Why: an unrelated broken read should neither stop the empty fast path nor make an uncertain wait eligible.
 def test_known_stop_empty_queue_short_circuits(tmp_path, monkeypatch):
+    # Make any attempt to read session evidence observable.
     def unavailable():
         raise sqlite3.OperationalError("session read failed")
 
@@ -178,6 +179,7 @@ def test_wait_scan_is_streamed_and_closed(tmp_path, classify):
         )
         reads = []
 
+        # Inspect the projected columns and interrupt the second row of a streamed scan.
         def observe(cursor, values):
             row = sqlite3.Row(cursor, values)
             if "action" in row.keys():

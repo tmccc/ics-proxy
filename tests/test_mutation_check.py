@@ -42,7 +42,8 @@ def test_import_failure_counts_as_caught_and_source_is_restored(tmp_path, monkey
     assert source.read_text() == original
 
 
-# The actual import, including an absolute test selector, must come from the staged copy on every run.
+# Intent: Run mutation tests with an absolute selector in both exported and Git source trees.
+# Why: Each test must import the staged copy and leave the working bytes untouched.
 @pytest.mark.parametrize("checkout", [False, True], ids=["export", "git"])
 def test_private_mutants_preserve_working_bytes(tmp_path, monkeypatch, checkout):
     monkeypatch.setattr(mutation_check, "ROOT", tmp_path)
@@ -70,7 +71,8 @@ def test_private_mutants_preserve_working_bytes(tmp_path, monkeypatch, checkout)
     assert source.read_bytes() == original
 
 
-# A user edit during baseline or mutant execution invalidates the result and must outlive cleanup.
+# Intent: Edit the original source during baseline and mutant execution.
+# Why: A concurrent edit must invalidate the result and survive cleanup.
 @pytest.mark.parametrize("during_mutant", [False, True])
 def test_concurrent_edit_is_preserved(tmp_path, monkeypatch, during_mutant):
     monkeypatch.setattr(mutation_check, "ROOT", tmp_path)
@@ -91,7 +93,8 @@ def test_concurrent_edit_is_preserved(tmp_path, monkeypatch, during_mutant):
     assert source.read_bytes() == original + b"# edit\n"
 
 
-# An interrupted mutant must discard its own source tree, even when pytest cannot report a result.
+# Intent: Interrupt a staged mutant before pytest can report a result.
+# Why: Cleanup must still discard its private tree and preserve the original source.
 @pytest.mark.parametrize("failure", [KeyboardInterrupt, subprocess.TimeoutExpired])
 def test_disposable_mutation_directory_owns_cleanup(tmp_path, monkeypatch, failure):
     monkeypatch.setattr(mutation_check, "ROOT", tmp_path)
@@ -100,6 +103,7 @@ def test_disposable_mutation_directory_owns_cleanup(tmp_path, monkeypatch, failu
     source.write_bytes(original)
     directories = []
 
+    # Let the unmodified baseline pass, then interrupt execution in a disposable mutant tree.
     def interrupt(command, *, cwd, **kwargs):
         directories.append(cwd)
         assert cwd != tmp_path and source.read_bytes() == original
@@ -119,7 +123,8 @@ def test_disposable_mutation_directory_owns_cleanup(tmp_path, monkeypatch, failu
     assert source.read_bytes() == original and all(not path.exists() for path in directories)
 
 
-# The test can change its own copy without changing the checkout. Reject a compromised baseline.
+# Intent: Change the staged source during the baseline run.
+# Why: A compromised baseline invalidates the comparison even if the checkout stays intact.
 def test_mutation_rejects_staged_baseline_edit(tmp_path, monkeypatch):
     monkeypatch.setattr(mutation_check, "ROOT", tmp_path)
     source = tmp_path / "model.py"

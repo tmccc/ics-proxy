@@ -567,6 +567,7 @@ def test_reporting_counts_only_lost_transitions(tmp_path):
     assert len(reporter.pending_events) == 20
     event_path.rmdir()
 
+    # Let four pending writes succeed before the event file fails again.
     def partial_write(path, row):
         if row["sequence"] == 10:
             raise OSError("event file unavailable again")
@@ -591,6 +592,7 @@ async def test_reporting_counts_coalesced_snapshot_gaps(tmp_path, last, lost):
     entered, release = threading.Event(), threading.Event()
     events, losses = [], []
 
+    # Hold the first write until later polls have filled the snapshot queue.
     def save(path, status):
         if not entered.is_set():
             entered.set()
@@ -598,6 +600,7 @@ async def test_reporting_counts_coalesced_snapshot_gaps(tmp_path, last, lost):
         if "diagnostics" in status:
             losses.append(status["diagnostics"]["reporting_dropped_events"])
 
+    # Capture the events that actually reach the writer after snapshots are discarded.
     def write(report):
         reporter.write(report, tmp_path / "status", tmp_path / "events", save, lambda path, row: events.append(row))
 

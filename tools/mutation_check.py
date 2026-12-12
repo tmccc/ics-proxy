@@ -193,6 +193,7 @@ def run(target: Path, pytest_args: list[str]) -> Iterator[tuple[Mutant, bool]]:
     tree = ast.parse(original)
     args = [arg.removeprefix(str(ROOT) + os.sep) for arg in pytest_args]
 
+    # Stage a fresh baseline or mutant and reject edits to either copy of the target.
     def execute(change: bytes | None = None) -> bool:
         with tempfile.TemporaryDirectory(prefix="mutation-source-", dir=os.environ.get("TMPDIR")) as directory:
             root = Path(directory)

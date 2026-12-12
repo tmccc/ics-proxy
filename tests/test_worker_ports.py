@@ -36,8 +36,8 @@ def test_worker_listener_scope_is_bounded(worker):
         pytest.fail("invalid pool admitted")
 
 
-# Plan both listeners before the first TCP server starts, using separate processes and the same pool.
-# A process killed before fixture teardown must leave no lock behind.
+# Intent: Plan two listeners from separate processes in the same pool before the first TCP bind.
+# Why: The plans must stay distinct, and an abrupt exit must release the lease.
 def test_concurrent_port_plans_survive_delayed_bind_and_worker_exit(monkeypatch):
     child = """
 import os, socket, sys
@@ -55,6 +55,7 @@ with listener_port_factory(13) as allocate:
     leases = []
     bind = socket.socket.bind
 
+    # Keep references to the actual UDP leases so teardown can be checked without rebinding.
     def track_lease(sock, address):
         bind(sock, address)
         if sock.type == socket.SOCK_DGRAM:
@@ -79,10 +80,12 @@ with listener_port_factory(13) as allocate:
     assert all(lease.fileno() == -1 for lease in leases)
 
 
-# A full pool must not spill over into a neighbouring worker's ports.
+# Intent: Exhaust every listener port in one worker's pool.
+# Why: A full pool must not spill over into a neighbouring worker's ports.
 def test_worker_listener_pool_exhaustion(monkeypatch):
     attempts = []
 
+    # Simulate a full listener pool and record every attempted port.
     def busy(_socket, address):
         attempts.append(address)
         raise OSError(errno.EADDRINUSE, "pool busy")

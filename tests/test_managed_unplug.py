@@ -241,7 +241,8 @@ def sent_stops(test: ChargeRig) -> list[int]:
     return [frame[3]["transactionId"] for frame in test.rig.bench.device_calls if frame[2] == "RemoteStopTransaction"]
 
 
-# Move only the recovery wall clock. A step cannot shorten the wait or keep the connector held indefinitely.
+# Intent: Step the recovery wall clock in both directions while measuring the unplug grace period.
+# Why: A clock correction must neither shorten the wait nor keep the connector held indefinitely.
 @pytest.mark.parametrize("step", [3600, -3600])
 async def test_unplug_grace_tracks_elapsed_time(tmp_path, tls, unused_tcp_port, monkeypatch, step):
     elapsed = 100.0
@@ -262,7 +263,8 @@ async def test_unplug_grace_tracks_elapsed_time(tmp_path, tls, unused_tcp_port, 
             assert test.rig.bench.firmware.effective_limit() == 0 and not starts(test.rig)
 
 
-# A charger reconnect and a host reboot invalidate different evidence. A legacy hold has no elapsed stamp.
+# Intent: Check elapsed evidence across a process replacement, host reboot and legacy journal.
+# Why: Only observations from the same clock can establish how long the connector was unplugged.
 @pytest.mark.parametrize("clock", ["same", "reboot", "legacy", "unavailable"])
 async def test_unplug_grace_survives_replacement(tmp_path, tls, unused_tcp_port, monkeypatch, clock):
     epoch, elapsed = "first-host", 100.0
