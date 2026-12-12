@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.3.0-rc12
+
+- Measure the unplug grace period by elapsed time so a clock adjustment cannot trigger early session closure.
+- Show when a previous session is waiting for charger closure or cloud acknowledgement in Home Assistant.
+- Report lost diagnostic transitions separately from failed writes. Keep the reporting queue bounded.
+- Reduce memory use when checking queued reports and read the latest 20 sessions in one query.
+- Reject oversized timestamps consistently when checking operator recovery evidence.
+- Isolate loopback test ports and mutation runs, and correct the recovery discovery command.
+
 ## 0.3.0-rc11
 
 - Close a verified stale app/schedule session after unplugging through the existing proxy owner, and wait for both closure records before restoring control.
