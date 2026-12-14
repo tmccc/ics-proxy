@@ -121,6 +121,7 @@ class VendorProfileReply:
     tracked: bool
     status: Literal["Accepted"] = "Accepted"
     saved: bool = False
+    late: bool = False
 
 
 @dataclass(frozen=True)
@@ -133,6 +134,7 @@ class VendorWriteReply:
     status: str
     plans: tuple[int, ...] = ()
     clearing: bool = False
+    late: bool = False
 
 
 @dataclass(frozen=True)
@@ -1231,12 +1233,33 @@ class CommandOutcomes:
         command = self.vendor(evidence.uncertain[0])
         if (
             command is not None
-            and command.action in TRANSACTION_COMMANDS
+            and (command.action in TRANSACTION_COMMANDS or command.action in ("SetChargingProfile", "DataTransfer"))
             and command.wire_result == "dispatched"
             and command.status is None
         ):
             return command.token
         return None
+
+    # Match the complete original request and dispatch before accepting evidence outside the handler.
+    def awaiting_late_write(
+        self,
+        mutation: str,
+        action: str,
+        digest: str,
+        wire: str,
+        request: str,
+        epoch: int,
+        boot: str | None,
+        local: int | None,
+        profile: int | None,
+    ) -> bool:
+        row = self.journal.db.execute(
+            "SELECT action,digest,wire_request,request,vendor_epoch,charger_boot,local,profile FROM mutations "
+            "JOIN vendor_command_scope ON token=mutation WHERE token=? AND origin='vendor' "
+            "AND state IN ('uncertain','pending') AND wire_result='dispatched'",
+            (mutation,),
+        ).fetchone()
+        return row is not None and tuple(row) == (action, digest, wire, request, epoch, boot, local, profile)
 
     # Keep the fact before any write, even when cancellation ends the original request handler.
     def capture(self, mutation: str, action: str, wire: str, frame: Frame) -> ForwardedReply | None:
@@ -1344,12 +1367,13 @@ class CommandOutcomes:
                 if row is None or (row["action"], row["wire_request"]) != (reply.action, reply.wire):
                     raise RecoveryRequiredError("charger reply no longer owns its original vendor write")
                 state = row["state"], row["wire_result"]
-                late_error = (
-                    state == ("uncertain", "dispatched")
-                    and reply.action in TRANSACTION_COMMANDS
+                late = state == ("uncertain", "dispatched") and (
+                    reply.action in TRANSACTION_COMMANDS
                     and reply.status == "call_error"
+                    or reply.late
+                    and reply.action in ("DataTransfer", "SetChargingProfile")
                 )
-                if not late_error and state not in (("pending", "dispatched"), ("pending", reply.status)):
+                if not late and state not in (("pending", "dispatched"), ("pending", reply.status)):
                     raise RecoveryRequiredError("vendor write is no longer awaiting this reply")
                 if row["wire_result"] == "dispatched":
                     if reply.plans:
@@ -1358,7 +1382,7 @@ class CommandOutcomes:
                             (reply.mutation, encoded(reply.plans), reply.clearing),
                         )
                     j.record_vendor_result(reply.mutation, reply.status)
-                    if late_error:
+                    if late:
                         j.db.execute("UPDATE mutations SET state='pending' WHERE token=?", (reply.mutation,))
             with j.atomic():
                 self._settle_vendor_write(reply.mutation, reply.action, reply.status)
@@ -1376,9 +1400,10 @@ class CommandOutcomes:
         if saved is not None:
             PlanBook(j).accepted(tuple(json.loads(saved["plans"])), bool(saved["clearing"]))
             j.db.execute("DELETE FROM vendor_plan_effects WHERE mutation=?", (mutation,))
-        confirmed = status != "call_error"
-        j.mutation_finished(mutation, confirmed)
-        if not confirmed:
+        if status != "call_error":
+            self._settle(mutation, action, status)
+        else:
+            j.mutation_finished(mutation, False)
             digest = j.db.execute("SELECT digest FROM mutations WHERE token=?", (mutation,)).fetchone()[0]
             j.put("uncertain_vendor_command", {"mutation": mutation, "action": action, "digest": digest})
 
@@ -1391,14 +1416,23 @@ class CommandOutcomes:
         try:
             with j.atomic():
                 row = j.db.execute(
-                    "SELECT action,wire_request,wire_result,profile FROM mutations "
-                    "JOIN vendor_command_scope ON mutation=token WHERE token=? AND origin='vendor' AND state='pending'",
+                    "SELECT action,wire_request,wire_result,profile,state FROM mutations "
+                    "JOIN vendor_command_scope ON mutation=token WHERE token=? AND origin='vendor'",
                     (reply.mutation,),
                 ).fetchone()
                 if (
                     row is None
                     or (row["action"], row["wire_request"]) != (reply.action, reply.wire)
                     or row["wire_result"] not in ("dispatched", "Accepted")
+                    or row["state"] != "pending"
+                    and not (
+                        reply.late
+                        and reply.action == "SetChargingProfile"
+                        and row["state"] == "uncertain"
+                        and row["wire_result"] == "dispatched"
+                        and reply.profile is not None
+                        and row["profile"] == reply.profile.local
+                    )
                 ):
                     raise RecoveryRequiredError("profile reply no longer owns its original command")
                 if row["wire_result"] == "dispatched":
@@ -1417,6 +1451,8 @@ class CommandOutcomes:
                         ),
                     )
                     j.record_vendor_result(reply.mutation, reply.status)
+                    if row["state"] == "uncertain":
+                        j.db.execute("UPDATE mutations SET state='pending' WHERE token=?", (reply.mutation,))
         except sqlite3.Error:
             if j.db.in_transaction:
                 raise
@@ -1477,7 +1513,7 @@ class CommandOutcomes:
                     )
         if current and saved["vendor_alias"] is not None:
             self._accept_profile(VendorProfileWrite(saved["vendor_alias"], identifier, saved["local_session"], False))
-        j.mutation_finished(mutation, True)
+        self._settle(mutation, saved["action"], "Accepted")
 
     # Commit the last accepted definition even if its old transaction has since closed.
     def _accept_profile(self, profile: VendorProfileWrite) -> None:

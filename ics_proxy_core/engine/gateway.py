@@ -30,7 +30,7 @@ from .command_outcomes import (
     VendorWriteReply,
 )
 from .command_processor import CommandPriority, CommandProcessor
-from .connection_scope import ControlScope, control_scope_matches, current_control_scope
+from .connection_scope import ControlScope, control_scope_matches, current_control_scope, current_scope
 from .control_decisions import StopZeroEvidence, VendorStopAlreadyAnsweredError
 from .delivery_reply import DeliveryReply, stop_result_shape_supported
 from .events import OBSERVATION_ACTIONS, validate_observation
@@ -1060,6 +1060,12 @@ class Gateway:
         other_reply: VendorWriteReply | None = None
         other_answer: Frame | None = None
         dispatched = False
+        finished = False
+        allow_late = action == "SetChargingProfile" or (
+            action == "DataTransfer"
+            and original.get("vendorId") == "IoCharger"
+            and original.get("messageId") == "setTransaction"
+        )
         retained_predecessors = ExitStack()
         wire = "c-" + uuid.uuid4().hex
         priority = CommandPriority.RESTRICT if action == "RemoteStopTransaction" else CommandPriority.NORMAL
@@ -1079,6 +1085,31 @@ class Gateway:
             nonlocal forwarded_reply, profile_reply, other_reply, other_answer
             if not dispatched or mutation is None:
                 return
+            if finished and allow_late:
+                # A protective zero may advance the control revision. Evidence still belongs to this
+                # physical Boot and exact dispatch, never to a replacement or a new control operation.
+                if (
+                    answer[0] != 3
+                    or received_action != action
+                    or answer[1] != wire
+                    or self._vendor_epoch != epoch
+                    or self._charger_epoch != charger_epoch
+                    or current_scope(self) != (charger_scope[0] if charger_scope else None)
+                    or vendor_transaction is not None
+                    and self.journal.local_id(vendor_transaction) != local_transaction
+                    or not self.journal.outcomes.awaiting_late_write(
+                        mutation,
+                        action,
+                        fingerprint(original),
+                        wire,
+                        token,
+                        epoch,
+                        connection[0].boot if connection else None,
+                        local_transaction,
+                        profile_write.local if profile_write else None,
+                    )
+                ):
+                    return
             if received_action in TRANSACTION_COMMANDS and answer[0] == 3:
                 forwarded_reply = self.journal.outcomes.capture(mutation, received_action, wire, answer)
                 if forwarded_reply is not None:
@@ -1101,8 +1132,11 @@ class Gateway:
                         answer,
                         profile_write,
                         self.charger.after_result is not None,
+                        late=finished,
                     )
                     self.journal.outcomes.save_profile_reply(profile_reply)
+                    if finished:
+                        self.journal.outcomes.publish_profile(profile_reply)
                     return
             try:
                 plan_accepted = ics_write is not None and ics_write.accepted(answer)
@@ -1120,6 +1154,7 @@ class Gateway:
                 status,
                 ics_write.plans if plan_accepted and ics_write is not None else (),
                 ics_write.clearing if ics_write is not None else False,
+                late=finished,
             )
             self.journal.outcomes.save_vendor_write(other_reply)
 
@@ -1316,7 +1351,7 @@ class Gateway:
                 on_dispatch=on_dispatch,
                 on_reply=owns_profile_reply if action in PROFILE_COMMANDS else None,
                 on_receive=received if write else None,
-                keep_late_reply=action in TRANSACTION_COMMANDS,
+                keep_late_reply=action in TRANSACTION_COMMANDS or allow_late,
                 prepare_call=refresh_stop_zero,
             )
             if write and forwarded_reply is None and profile_reply is None and other_reply is None:
@@ -1345,6 +1380,7 @@ class Gateway:
                 return reply_as(other_answer, token)
             text = build_call_error(token, "InternalError", "charger outcome is unconfirmed; request was not replayed")
         finally:
+            finished = True
             retained_predecessors.close()
             self.decide(finish, priority=priority)
         return text
