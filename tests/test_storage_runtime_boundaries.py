@@ -42,7 +42,9 @@ async def lifecycle(bench, charger, cycle):
     response = decode(await charger.recv())
     assert response[0:2] == [3, token]
     local = response[2]["transactionId"]
-    await until(lambda: bench.store.vendor_id(local) == 9001 and bench.store.next_delivery() is None)
+    await until(lambda: bench.store.vendor_id(local) is not None and bench.store.next_delivery() is None)
+    [vendor] = [allocated for original, allocated in bench.starts.values() if original == start]
+    assert vendor == 9001 + cycle and bench.store.vendor_id(local) == vendor
     meter = {
         "connectorId": 1,
         "transactionId": local,
@@ -56,11 +58,11 @@ async def lifecycle(bench, charger, cycle):
     await until(lambda: bench.store.next_delivery() is None and bench.store.active() is None)
     actual = [f for f in bench.calls if f[0] == 2 and f[2] in ("StartTransaction", "MeterValues", "StopTransaction")]
     assert actual[-3][2:] == ["StartTransaction", start]
-    assert actual[-2][2:] == ["MeterValues", meter | {"transactionId": 9001}]
-    assert actual[-1][2:] == ["StopTransaction", stop | {"transactionId": 9001}]
+    assert actual[-2][2:] == ["MeterValues", meter | {"transactionId": vendor}]
+    assert actual[-1][2:] == ["StopTransaction", stop | {"transactionId": vendor}]
     with closing(sqlite3.connect(bench.store.path)) as reader:
         saved = reader.execute("SELECT vendor,stop FROM transactions WHERE local=?", (local,)).fetchone()
-        assert saved[0] == 9001 and json.loads(saved[1]) == stop
+        assert saved[0] == vendor and json.loads(saved[1]) == stop
 
 
 # Intent: a failed overlapping charger replacement closes both abandoned sockets and permits a clean reconnect.
