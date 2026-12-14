@@ -82,6 +82,8 @@ async def test_issued_start_proof_sequences(
             assert child.durable()["metadata"]["control"]["start_pending"] is True
             # Keep the real hard deadline and the peer-owned command evidence separate from elapsed time.
             await asyncio.sleep(max(0, state["hard_deadline_epoch"] - time.time()) + 0.05)
+            # The Start is unresolved until the independent evidence below. Only this generation must exit uncertain.
+            child.expect_uncertain_shutdown()
             await child.close()
             before = list(child.rig.bench.device_calls)
             settlement = ledger.settle(identifier, starts(child.rig))
