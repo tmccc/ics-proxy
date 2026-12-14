@@ -91,6 +91,8 @@ def current_refusal(current: ManagedCurrentLimits, native: HandoverEvidence | No
         return "cloud_delivery_pending"
     if not facts.mutations_confirmed():
         return "mutation_unconfirmed"
+    if c.requests.pending_pause():
+        return "pause_pending"
     if c.requests.return_in_progress():
         return "return_pending"
     if c.charging.lease is not None:

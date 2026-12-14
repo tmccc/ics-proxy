@@ -547,3 +547,26 @@ async def test_offline_local_start_and_stop_then_real_cloud_backfill(
             if frame[0] == 2 and frame[2] in ("StartTransaction", "StopTransaction")
         ]
         assert lifecycle == ["StartTransaction", "StopTransaction"] and len(starts(test.rig)) == 1
+
+
+# An accepted owner Pause must keep its exact revision until fresh proof completes the receipt.
+async def test_idle_current_waits_for_pause_receipt(tmp_path, tls, unused_tcp_port, monkeypatch):
+    async with adjustable(tmp_path, tls, unused_tcp_port, monkeypatch) as test:
+        c = test.controller
+        pause, change = uuid.uuid4().hex, uuid.uuid4().hex
+        c.command(pause, "pause", c.requests.intent().revision)
+        await c.pause_task
+        intent = c.requests.intent()
+        assert c.requests.pending_pause() and c.requests.receipt(pause)["state"] == "accepted"
+        with pytest.raises(RecoveryRequiredError, match="requires fresh idle authority"):
+            c.command(change, "set_current", intent.revision, current_a=16)
+        assert not c.current.available(c.latest_native)
+        assert c.requests.intent() == intent and c.requests.receipt(change)["state"] == "not_found"
+        await healthy(c)
+        assert c.requests.receipt(pause)["state"] == "completed"
+        c.command(change, "set_current", intent.revision, current_a=16)
+        await c.current.settle()
+        status = await healthy(c)
+        assert c.requests.receipt(change)["state"] == "completed"
+        assert status["requested_current_a"] == 16 and status["station_ceiling_a"] == 0
+        assert not starts(test.rig)
