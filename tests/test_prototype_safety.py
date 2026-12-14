@@ -543,3 +543,41 @@ async def test_invalid_composite_coverage_fails_closed(tmp_path: Path, change: s
         await rig.gateway.stop()
     assert not rig.gateway.controls.ready and rig.store.get("control")["inhibit"]
     await rig.close()
+
+
+# Intent: replace the controller across a small clock step, an expiry and a host clock change.
+# Why: a still-pending Start must not gain time from replacement or become reusable after its deadline.
+@pytest.mark.parametrize("change", ["same", "rewind", "new-boot", "unavailable", "legacy"])
+async def test_replacement_checks_original_elapsed_grant(tmp_path, monkeypatch, change):
+    wall, elapsed, epoch = 2000.0, 100.0, "host-a"
+    monkeypatch.setattr(authorisation, "time", SimpleNamespace(time=lambda: wall, monotonic=lambda: elapsed))
+    monkeypatch.setattr(authorisation, "host_clock_epoch", lambda: epoch, raising=False)
+    monkeypatch.setattr(authorisation, "host_boottime", lambda: elapsed, raising=False)
+    rig = Rig(tmp_path / "grant.db", Policy(trust_vendor_start_tags=True, vendor_tag_ttl_s=60))
+    try:
+        owner = rig.gateway.authorisation
+        token = owner.reserve("APP", prepared=True)
+        elapsed += 30
+        wall += 30
+        owner.issue(token)
+        wall += 58
+        elapsed += 61 if change == "rewind" else 58
+        if change == "new-boot":
+            epoch = "host-b"
+        if change == "unavailable":
+            epoch = None
+        if change == "legacy":
+            grant = rig.store.get("vendor_start_grant")
+            grant.pop("elapsed_expiry", None)
+            rig.store.put("vendor_start_grant", grant)
+        replacement = authorisation.VendorAuthorisation(rig.store, 60)
+        assert replacement.allows("APP") is (change == "same")
+        assert replacement.pending() and replacement.expired_pending() is (change != "same")
+        if change == "same":
+            elapsed += 2
+            wall -= 2
+            assert not replacement.allows("APP")
+        with pytest.raises(ConflictError):
+            replacement.reserve("NEW")
+    finally:
+        await rig.close()

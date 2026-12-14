@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import time
 import uuid
 from typing import Any
 
 from .auth_info import tag_key
+from .schedule_clock import host_boottime, host_clock_epoch
 from .store import ConflictError, Journal
 
 
@@ -18,13 +20,15 @@ class VendorAuthorisation:
         self.journal, self.ttl = journal, ttl
         self._deadline: tuple[str, float, float] | None = None
 
-    # Keep the durable wall expiry for replacement and use elapsed time while this process owns the grant.
+    # Retain the wall expiry for existing readers and bind elapsed time to this host boot and namespace.
     def _save_timed(self, grant: dict[str, Any], token: str) -> None:
         expires, deadline = time.time() + self.ttl, time.monotonic() + self.ttl
-        self.journal.put("vendor_start_grant", {**grant, "expires": expires})
+        epoch, issued = host_clock_epoch(), host_boottime()
+        proof = {"epoch": epoch, "issued": issued, "ttl": self.ttl, "expires": expires, "token": token}
+        self.journal.put("vendor_start_grant", {**grant, "expires": expires, "elapsed_expiry": proof})
         self._deadline = token, expires, deadline
 
-    # Use the elapsed deadline for the matching live grant and the saved expiry after restart.
+    # Replacement can shorten permission but cannot revive it. An unproven grant still owns its pending debt.
     def _unexpired(self, grant: dict[str, Any]) -> bool:
         expires = grant.get("expires")
         if not isinstance(expires, (int, float)) or isinstance(expires, bool):
@@ -32,7 +36,23 @@ class VendorAuthorisation:
         elapsed = self._deadline
         if elapsed is not None and elapsed[:2] == (grant.get("token"), expires):
             return time.monotonic() < elapsed[2]
-        return expires > time.time()
+        proof = grant.get("elapsed_expiry")
+        if not isinstance(proof, dict) or proof.get("expires") != expires or proof.get("token") != grant.get("token"):
+            return False
+        issued, duration = proof.get("issued"), proof.get("ttl")
+        current, epoch = host_boottime(), host_clock_epoch()
+        return (
+            epoch is not None
+            and proof.get("epoch") == epoch
+            and isinstance(issued, (int, float))
+            and not isinstance(issued, bool)
+            and math.isfinite(issued)
+            and type(duration) is int
+            and 0 < duration <= self.ttl
+            and current is not None
+            and 0 <= issued <= current < issued + duration
+            and expires > time.time()
+        )
 
     # Keep a grant bound to its unresolved request until the charger refuses it or reports a session.
     def _pending(self, grant: dict[str, Any]) -> bool:
