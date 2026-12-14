@@ -527,6 +527,23 @@ class RecoveryControl:
             and j.vendor_id(local) is not None
             and (reason == "unplugged_session_pending" or current.get("reason") == "unplugged_session_pending")
         ):
+            # Only a fresh unplug of the later mapped session can begin its own grace period.
+            # A's actual Stop report closes A alone. It never proves station idle or releases B.
+            earlier = current.get("closure_local")
+            if (
+                reason == "unplugged_session_pending"
+                and type(earlier) is int
+                and earlier != local
+                and j.outcomes.closing_report(earlier) is not None
+                and j.vendor_id(earlier) is not None
+                and current.get("local") == j.active() == local
+                and current.get("start") == start
+            ):
+                current = dict(current)
+                current["previous_closure_local"] = earlier
+                current["at_epoch"] = time.time()
+                for key in ("closure_local", "closure_stop", "unplug_clock"):
+                    current.pop(key, None)
             # A verified unplug can occur during an earlier native or connection hold.
             current = self._bind_mapped_unplug(current, local, start)
         if current.get("local") is not None and local is None:

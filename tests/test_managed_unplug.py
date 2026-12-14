@@ -826,3 +826,38 @@ async def test_unplug_stop_rechecks_authority_after_native_read(tmp_path, tls, u
         assert sent_stops(test) == ([local] if change in ("none", "pause") else [])
         assert ("closure_stop" in j.get(ORDINARY_HOLD, {})) == (change == "none")
         assert test.rig.bench.firmware.effective_limit() == 0
+
+
+# Intent: a second mapped session unplugged during a previous closure gets its own full grace and one Stop.
+# Why: the prior session's Stop cannot cover the later session or release the charger while it remains open.
+async def test_new_mapped_unplug_during_earlier_hold(tmp_path, tls, unused_tcp_port, monkeypatch):
+    async with ready(tmp_path, tls, unused_tcp_port, monkeypatch, native_peer=UnpluggedSessionPeer) as test:
+        c, rig, j = test.controller, test.rig, test.session.journal
+        original = await hold_unplugged_session(test)
+        rig.bench.cp, rig.bench.connection = "B", "Plug"
+        expire_unplugged_grace(test)
+        await c.tick()
+        assert sent_stops(test) == [original]
+        rig.peer.retained_local = original
+        await report_actual_stop(test, original)
+        await c.tick()
+        rig.peer.retained_local = rig.peer.plan_session = None
+        later = await positive_flow(test, "daily", call_id="second-daily", meter_start=1100)
+        await c.tick()
+        assert j.outcomes.closing_report(original) and not j.outcomes.stop_report_closed(original)
+        assert j.get(ORDINARY_HOLD)["closure_local"] == original and j.active() == later
+        rig.bench.cp, rig.bench.connection = "A", "Unplug"
+        rig.peer.paused, rig.peer.permission_enabled = True, False
+        await c.tick()
+        assert j.get(ORDINARY_HOLD)["closure_local"] == later
+        assert rig.bench.firmware.effective_limit() == 0 and sent_stops(test) == [original]
+        expire_unplugged_grace(test)
+        for _ in range(3):
+            await c.tick()
+        assert sent_stops(test) == [original, later]
+        assert j.active() == later and rig.bench.firmware.effective_limit() == 0 and not starts(rig)
+        await close_session(rig, test.session, test.charger, later)
+        rig.bench.cp, rig.bench.connection = "B", "Plug"
+        rig.peer.plan_session = None
+        assert (await healthy(c))["station_ceiling_a"] == 6
+        assert j.outcomes.stop_report_closed(original) and j.outcomes.stop_report_closed(later)
