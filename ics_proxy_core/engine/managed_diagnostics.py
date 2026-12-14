@@ -8,6 +8,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from .control_decisions import StopDecision
+from .events import OBSERVATION_ACTIONS
 from .managed_intent import unfinished_owner_requests
 from .managed_native_repair import AUDITS, REVOCATIONS, repair_pending, repair_revoked, repair_sources
 from .managed_sources import ORDINARY_HOLD
@@ -263,6 +264,73 @@ def ordinary_closure_verified(c: ManagedController, local: int, now: float) -> b
     return c.native.station_zero_refusal(list(native.physical.resources)) is None
 
 
+# A native-first closure is waiting for the missing exact report. Never use a different session's evidence.
+def missing_stop_report(c: ManagedController) -> int | None:
+    journal = c.session.journal
+    hold = journal.get(ORDINARY_HOLD, {})
+    local = hold.get("local")
+    if (
+        hold.get("reason") == "native_closure_pending"
+        and type(local) is int
+        and local == journal.active()
+        and c.ordinary.active()
+        and journal.vendor_id(local) is not None
+        and c.ordinary.start_digest(local) == hold.get("start")
+        and journal.outcomes.closing_report(local) is None
+    ):
+        return local
+    return None
+
+
+# Report the age of this hold separately from the age of a charging transaction.
+def closure_progress(c: ManagedController, local: int, now: float, *, missing: bool, delivery: bool) -> dict[str, Any]:
+    journal = c.session.journal
+    hold = journal.get(ORDINARY_HOLD, {})
+    outcome = ordinary_closure_outcome(c, local)
+    since = timestamp(hold.get("at_epoch"))
+    elapsed = c.ordinary.control.unplug_elapsed(hold)
+    if elapsed is None and since is not None and now >= since:
+        elapsed = now - since
+    reported = journal.outcomes.closing_report(local) is not None
+    if delivery:
+        action = "await_cloud_acknowledgement"
+    elif reported:
+        action = "await_native_closure"
+    elif missing:
+        action = "check_missing_stop_report"
+    elif outcome == "rejected":
+        action = "owner_pause"
+    elif outcome == "unconfirmed":
+        action = "check_stop_outcome"
+    else:
+        action = "await_stop_report"
+    return {
+        "closure_session_id": local,
+        "closure_stop_outcome": outcome,
+        "closure_report_received": reported,
+        "closure_age_seconds": elapsed,
+        "closure_next_action": action,
+    }
+
+
+# A Return can be waiting behind routine observations without a failed command or a disconnected cloud.
+def return_backlog(
+    c: ManagedController, status: dict[str, Any], commands: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    if not status.get("return_pending") or not status.get("pending_observations"):
+        return None
+    head = c.session.journal.db.execute("SELECT action FROM outbox ORDER BY seq LIMIT 1").fetchone()
+    if head is None or head[0] not in OBSERVATION_ACTIONS:
+        return None
+    age = next((row["age_seconds"] for row in commands if row["action"] == "app_control"), None)
+    return {
+        "action": head[0],
+        "observations": status["pending_observations"],
+        "age_seconds": age,
+        "next_action": "await_cloud_acknowledgement",
+    }
+
+
 # This synchronous projection reads retained state only: it never calls tick, audit, reconciliation or charger I/O.
 def snapshot(c: ManagedController, status: dict[str, Any], now: float | None = None) -> dict[str, Any]:
     current = time.time() if now is None else now
@@ -275,6 +343,9 @@ def snapshot(c: ManagedController, status: dict[str, Any], now: float | None = N
         reconciliation = status.get("operator_reconciliation_required", False)
         owner_closure_pending = False
         closure_session = None
+        missing = False
+        backlog = return_backlog(c, status, commands)
+        expired = c.charging.expired_unbound_start()
         if (
             fault is None
             and status.get("state") in ("reconciling", "waiting_for_cloud")
@@ -289,6 +360,9 @@ def snapshot(c: ManagedController, status: dict[str, Any], now: float | None = N
                     local = journal.active()
                 owner_closure_pending = local is not None and c.native.owner_closure_observed(local, current)
             closure_session = c.ordinary.held_unplugged_session()
+            if closure_session is None:
+                closure_session = missing_stop_report(c)
+                missing = closure_session is not None
         closure_verified = closure_session is not None and ordinary_closure_verified(c, closure_session, current)
         closure_delivery_pending = (
             closure_verified
@@ -307,6 +381,10 @@ def snapshot(c: ManagedController, status: dict[str, Any], now: float | None = N
             (gateway.authorisation.expired_pending(), "cloud_start_grant_expired"),
             (status.get("charger_connected") is False, "charger_disconnected"),
             (owner_closure_pending, "owner_session_closure_pending"),
+            (missing, "stop_report_missing"),
+            (expired, "expired_unbound_start"),
+            (backlog is not None, "return_waiting_for_reports"),
+            (bool(status.get("cloud_report_delay")), "cloud_report_delayed"),
             (closure_session is not None and not closure_verified, ORDINARY_CLOSURE),
             (status.get("cloud_connected") is False, "cloud_disconnected"),
             (status.get("boot_verified") is False, "boot_unverified"),
@@ -336,11 +414,10 @@ def snapshot(c: ManagedController, status: dict[str, Any], now: float | None = N
             "original_fault": fault,
             "current_fault": status.get("fault") if status.get("fault") in FAULTS else None,
             "blockers": blockers,
+            **({"return_wait": backlog} if backlog is not None else {}),
+            **({"start_next_action": "review_local_start"} if expired else {}),
             **(
-                {
-                    "closure_session_id": closure_session,
-                    "closure_stop_outcome": ordinary_closure_outcome(c, closure_session),
-                }
+                closure_progress(c, closure_session, current, missing=missing, delivery=closure_delivery_pending)
                 if closure_session is not None and (not closure_verified or closure_delivery_pending)
                 else {}
             ),

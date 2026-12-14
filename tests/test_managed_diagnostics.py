@@ -282,6 +282,8 @@ async def test_ordinary_unplug_diagnostics_bind_the_current_mapped_session(
         journal.put(ORDINARY_HOLD, saved)
         detail = snapshot(c, poll | {"state": "waiting_for_cloud", "cloud_connected": False})
         assert detail["closure_stop_outcome"] == reply.lower()
+        assert detail["closure_age_seconds"] >= 0
+        assert detail["closure_next_action"] == ("owner_pause" if reply == "Rejected" else "await_stop_report")
         assert "cloud_disconnected" in detail["blockers"]
         assert call_id not in json.dumps(detail) and ticket not in json.dumps(detail) and boot not in json.dumps(detail)
 
@@ -661,3 +663,48 @@ def test_reporting_retries_failed_transition_in_order(tmp_path, shutdown):
     assert [json.loads(line)["state"] for line in event_path.read_text().splitlines()] == (
         ["attention"] if shutdown else ["attention", "healthy"]
     )
+
+
+# Intent: show a mapped open session despite a native idle sample, without inventing its closing report.
+# Why: verified zero alone cannot close the lifecycle or permit another Start.
+async def test_idle_charger_with_missing_report_has_specific_wait(tmp_path, tls, unused_tcp_port, monkeypatch):
+    async with ready(tmp_path, tls, unused_tcp_port, monkeypatch, native_peer=UnpluggedSessionPeer) as test:
+        c, rig, journal = test.controller, test.rig, test.session.journal
+        local = await positive_flow(test, "daily")
+        await healthy(c)
+        rig.bench.firmware.active = None
+        rig.bench.firmware.requested_current = 0
+        rig.peer.plan_session = None
+        rig.peer.paused, rig.peer.permission_enabled = True, False
+        rig.bench.cp, rig.bench.connection = "B", "Plug"
+        for _ in range(3):
+            poll = await c.tick()
+        assert journal.active() == local and rig.bench.firmware.effective_limit() == 0
+        before = list(rig.bench.device_calls)
+        detail = snapshot(c, poll)
+        assert detail["closure_session_id"] == local and detail["closure_age_seconds"] >= 0
+        assert detail["closure_next_action"] == "check_missing_stop_report"
+        assert "stop_report_missing" in detail["blockers"]
+        assert not journal.outcomes.closing_report(local) and rig.bench.device_calls == before
+
+
+# Intent: show a Return waiting for routine reports even when the service and cloud registration are healthy.
+# Why: a queue held up by observations must remain distinct from a failed charging command.
+async def test_diagnostics_explain_return_backlog(tmp_path, tls, unused_tcp_port, monkeypatch):
+    async with ready(tmp_path, tls, unused_tcp_port, monkeypatch) as test:
+        c, j = test.controller, test.session.journal
+        c.command(uuid.uuid4().hex, "pause", c.requests.intent().revision)
+        paused = await healthy(c)
+        attempt = uuid.uuid4().hex
+        c.command(attempt, "app_control", c.requests.intent().revision)
+        for _ in range(3):
+            j.enqueue("StatusNotification", {"connectorId": 1, "errorCode": "NoError", "status": "Available"})
+        view = refresh_for_read(c, paused)
+        detail = snapshot(c, view)
+        assert detail["return_wait"]["action"] == "StatusNotification"
+        assert detail["return_wait"]["observations"] == 3 and detail["return_wait"]["age_seconds"] >= 0
+        assert "return_waiting_for_reports" in detail["blockers"]
+        assert c.requests.receipt(attempt)["state"] == "accepted" and test.rig.bench.firmware.effective_limit() == 0
+        await until(lambda: j.next_delivery() is None)
+        assert "return_wait" not in snapshot(c, refresh_for_read(c, view))
+        assert (await healthy(c))["station_ceiling_a"] == 6
