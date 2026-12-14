@@ -124,6 +124,11 @@ class TimerBench:
         self.start = int(clock.now) + 180
         self.device = rig.bench.firmware
 
+    @property
+    def controller(self) -> ManagedController:
+        """Receipt checks must follow the current controller across process replacement."""
+        return self.c
+
     # Drive a new transaction only when the wire plan is scheduled on this exact local minute.
     async def fire(self, plan_id: int, *, demand: bool = True) -> int:
         plan = self.device.plans[plan_id]

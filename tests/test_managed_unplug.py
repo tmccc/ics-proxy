@@ -784,3 +784,43 @@ async def test_unplugged_option_requires_native_bounded_mode_and_disabled_local_
                 allow_unplugged_native=True,
             )
         assert not rig.prepared.config.journal.exists()
+
+
+# A stale read must never transfer the unplug hold's Stop authority to a different decision.
+@pytest.mark.parametrize("change", ["none", "pause", "closed", "fault", "shutdown", "boot", "hold"])
+async def test_unplug_stop_rechecks_authority_after_native_read(tmp_path, tls, unused_tcp_port, monkeypatch, change):
+    async with ready(tmp_path, tls, unused_tcp_port, monkeypatch, native_peer=UnpluggedSessionPeer) as test:
+        c, j = test.controller, test.session.journal
+        local = await hold_unplugged_session(test)
+        expire_unplugged_grace(test)
+        read = c.native.read
+        observed = False
+
+        async def interrupt(**kwargs):
+            nonlocal observed
+            native = await read(**kwargs)
+            if kwargs.get("stop_only") and not observed:
+                observed = True
+                if change == "pause":
+                    c.command(uuid.uuid4().hex, "pause", c.requests.intent().revision)
+                elif change == "closed":
+                    await close_session(test.rig, test.session, test.charger, local)
+                elif change == "fault":
+                    c.fault("owner_control_or_delivery_uncertain")
+                elif change == "shutdown":
+                    c.request_stop()
+                elif change == "boot":
+                    j.put("boot", BOOT | {"firmwareVersion": "changed"})
+                elif change == "hold":
+                    j.put(ORDINARY_HOLD, j.get(ORDINARY_HOLD) | {"reason": "native_closure_pending"})
+            return native
+
+        with monkeypatch.context() as patch:
+            patch.setattr(c.native, "read", interrupt)
+            await c.ordinary.request_unplugged_stop(local)
+        assert observed
+        if change == "pause":
+            await c.pause_task
+        assert sent_stops(test) == ([local] if change in ("none", "pause") else [])
+        assert ("closure_stop" in j.get(ORDINARY_HOLD, {})) == (change == "none")
+        assert test.rig.bench.firmware.effective_limit() == 0

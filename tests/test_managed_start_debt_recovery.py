@@ -14,6 +14,7 @@ from ics_proxy_core.engine.trial_rollback import require_lifecycle_idle
 from tests.handover_helpers import crash
 from tests.managed_rig import healthy, introduced, managed_session, starts
 from tests.native_schedule_support import ZONE, timer_bench
+from tests.recovery_barriers import completed_control
 from tests.test_managed_start_overlap import close_in_order, delayed_owner, expire, owner_tag
 from tests.tls_support import tls as tls
 
@@ -101,8 +102,10 @@ async def test_expired_debt_preserves_verified_daily(
         assert set(b.stops()) == {daily, owner} and b.device.effective_limit() == 0
         await close_in_order(b, owner, "native" if boundary == "outage" else "ledger")
         assert (await healthy(b.c))["local_hold_verified"]
-        b.c.command(uuid.uuid4().hex, "app_control", b.c.requests.intent().revision)
-        assert (await healthy(b.c))["station_ceiling_a"] == selected
+        returning = uuid.uuid4().hex
+        revision = b.c.requests.intent().revision
+        b.c.command(returning, "app_control", revision)
+        await completed_control(b, returning, mode="app", revision=revision + 1, ceiling=selected)
         following = await b.advance_idle_to(int(datetime(2026, 11, 12, tzinfo=ZONE).timestamp()))
         assert following not in (daily, owner) and (await healthy(b.c))["current_a"] == selected
         await b.advance_running_plan(9, following, int(datetime(2026, 11, 12, 6, tzinfo=ZONE).timestamp()))
