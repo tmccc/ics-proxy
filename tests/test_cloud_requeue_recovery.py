@@ -9,6 +9,7 @@ from contextlib import contextmanager
 import pytest
 from websockets.asyncio.server import serve
 
+from ics_proxy_core.engine import transient_delivery
 from ics_proxy_core.engine.gateway import decode
 from ics_proxy_core.engine.security import TRANSPORT_LOG
 from ics_proxy_core.frames import build_call, build_call_result
@@ -53,7 +54,7 @@ class LostDeliveryBench(Bench):
 
 # Exercise actual transaction entry, update and deferred commit failures without replacing a journal method.
 @contextmanager
-def refused_requeue(journal, token, boundary):
+def refused_requeue(journal, token, boundary, *, timeout_record=False):
     db, refused = journal.db, []
     if boundary == "begin":
         # Count real denied transaction admissions, leaving reads available to the receiver and supervisor.
@@ -75,13 +76,11 @@ def refused_requeue(journal, token, boundary):
         else:
             effect = "SELECT RAISE(ABORT,'synthetic requeue refusal');"
         assert token.startswith("e-") and len(token) == 34 and all(c in "0123456789abcdef" for c in token[2:])
-        db.execute(
-            "CREATE TRIGGER refuse_requeue BEFORE UPDATE OF state ON outbox WHEN OLD.token='"
-            + token
-            + "' AND NEW.state='queued' BEGIN SELECT witness_requeue(); "
-            + effect
-            + " END"
-        )
+        if timeout_record:
+            target = "INSERT ON meta WHEN NEW.key='cloud_report_timeout'"
+        else:
+            target = f"UPDATE OF state ON outbox WHEN OLD.token='{token}' AND NEW.state='queued'"
+        db.execute(f"CREATE TRIGGER refuse_requeue BEFORE {target} BEGIN SELECT witness_requeue(); {effect} END")
     try:
         yield refused
     finally:
@@ -106,13 +105,16 @@ async def charger_call(charger, action, payload):
 # Intent: lost routine/Stop responses recover on the same live runtime despite actual cleanup SQL failures.
 # Why: cancellation must reach retirement, while only an unanswered non-Start head may be retried automatically.
 @pytest.mark.parametrize("action", ["StatusNotification", "StopTransaction"])
-@pytest.mark.parametrize("route", ["timeout", "disconnect"])
+@pytest.mark.parametrize("route", ["timeout", "timeout-record", "disconnect"])
 @pytest.mark.parametrize("boundary", ["begin", "statement", "commit"])
 async def test_unanswered_delivery_retries_after_cleanup_storage_heals(
-    tmp_path, tls, admission, action, route, boundary
+    tmp_path, tls, admission, action, route, boundary, monkeypatch
 ):
+    # Allow the real delayed retry to reach the requeue transaction inside the fixture deadline.
+    if route != "disconnect":
+        monkeypatch.setattr(transient_delivery, "RETRY_INTERVAL", 0.2)
     bench = LostDeliveryBench(tmp_path / "journal.db", tls, admission)
-    bench.gateway.vendor.timeout = 0.4 if route == "timeout" else 5
+    bench.gateway.vendor.timeout = 5 if route == "disconnect" else 0.4
     try:
         async with serve(
             bench.vendor, "127.0.0.1", 0, ssl=bench.server_tls, subprotocols=["ocpp1.6"], logger=TRANSPORT_LOG
@@ -138,7 +140,9 @@ async def test_unanswered_delivery_retries_after_cleanup_storage_heals(
                     head = bench.store.next_delivery()
                     assert head is not None and head.state == "inflight" and head.token == bench.dropped[1]
                     original = bench.dropped
-                    with refused_requeue(bench.store, head.token, boundary) as refusals:
+                    with refused_requeue(
+                        bench.store, head.token, boundary, timeout_record=route == "timeout-record"
+                    ) as refusals:
                         if route == "disconnect":
                             await bench.connections[-1].close()
                         await until(lambda: bool(refusals))
@@ -150,7 +154,10 @@ async def test_unanswered_delivery_retries_after_cleanup_storage_heals(
                     assert copies == [original, original]
                     assert runtime._runner is not None and not runtime._runner.done()
                     assert runtime.status.charger_connected and bench.gateway.vendor_registration == "Accepted"
-                assert runtime.status.reconnects >= 3
+                if route == "disconnect":
+                    assert runtime.status.reconnects >= 3
+                else:
+                    assert runtime.status.reconnects == len(bench.connections) == 1
     finally:
         await bench.close()
 
