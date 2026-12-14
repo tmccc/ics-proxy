@@ -192,3 +192,34 @@ async def test_routine_rejection_audit_is_bounded(tmp_path, tls, unused_tcp_port
             )
         finally:
             reopened.close()
+
+
+# Intent: consume a persisted routine refusal even when its diagnostic text cannot bind to SQLite.
+# Why: the journal can already contain a real correlated answer and must never have to replay the report.
+@pytest.mark.parametrize("code", ["unencodable-" + chr(0xD800), "X" * 2048], ids=["invalid-text", "long"])
+async def test_reopen_and_settle_report_with_unusable_diagnostic(tmp_path, code):
+    from ics_proxy_core.engine.delivery_reply import DeliveryReply
+    from ics_proxy_core.engine.gateway import Gateway
+    from ics_proxy_core.engine.store import fingerprint
+
+    path = tmp_path / "saved.db"
+    journal = Journal(path, "OBSERVATION")
+    action, payload = REPORTS[0]
+    token = journal.enqueue(action, payload)
+    journal.mark_sent(journal.next_delivery())
+    item = journal.next_delivery()
+    reply = DeliveryReply.received(item, [4, token, code, "refused", {}])
+    reply.save(journal, item)
+    journal.close()
+    replacement = Journal(path, "OBSERVATION")
+    gateway = Gateway(replacement)
+    try:
+        if replacement.next_delivery() is not None:
+            head = gateway._prepare_delivery()
+            assert gateway._settle_delivery(head) == "acknowledged"
+        assert replacement.next_delivery() is None
+        row = replacement.db.execute("SELECT token,digest,code FROM rejected_observations").fetchone()
+        assert tuple(row) == (token, fingerprint(payload), "sha256:" + fingerprint(code))
+    finally:
+        await gateway.close()
+        replacement.close()

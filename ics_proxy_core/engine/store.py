@@ -978,6 +978,15 @@ class Journal:
                 or legacy != (code is None)
             ):
                 raise RecoveryRequiredError("routine rejection no longer identifies the exact delivery head")
+            # Previously saved JSON can contain diagnostic text that SQLite TEXT cannot represent.
+            # Keep the exact report identity and a bounded fingerprint of unusable or oversized codes.
+            if code is not None:
+                try:
+                    usable = len(code.encode("utf-8")) <= 256
+                except UnicodeEncodeError:
+                    usable = False
+                if not usable:
+                    code = "sha256:" + fingerprint(code)
             self.db.execute(
                 "INSERT INTO rejected_observations VALUES(?,?,?,?,?,?,?)",
                 (item.token, item.action, fingerprint(item.payload), item.transaction, code, expected, time.time()),
