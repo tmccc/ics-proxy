@@ -21,6 +21,7 @@ from tests.current_rig import commissioned
 from tests.handover_helpers import NativeVehiclePeer, crash
 from tests.managed_rig import OwnerBench
 from tests.management_peer import TOKEN, call
+from tests.peer_checks import finish_reader
 from tests.prototype_rig import BOOT, START
 
 ProcessTiming = Literal["production", "fast-poll", "fast-start-expiry", "fast-cloud-retry"]
@@ -311,22 +312,26 @@ class ServiceProcess:
         if self.socket is not None:
             await self.socket.close()
         if self.reader is not None:
-            self.reader.cancel()
-            await asyncio.gather(self.reader, return_exceptions=True)
+            await finish_reader(self.reader)
         if self.collector is not None:
             await self.collector
         self.socket = self.reader = self.collector = None
 
-    # Final teardown may gracefully stop a surviving replacement; the tested death never uses this path.
+    # Only a deliberate kill recorded by this fixture can end a generation abnormally.
     async def close(self):
-        if self.process is not None and self.process.returncode is None:
-            self.process.terminate()
+        process = self.process
+        if process is not None and process.returncode is None:
+            process.terminate()
             try:
                 await asyncio.wait_for(self.process.wait(), 15)
             except TimeoutError:
                 self.process.kill()
                 await self.process.wait()
         await self.disconnect()
+        if process is not None and not any(
+            k["generation"] == self.generation and k["pid"] == process.pid for k in self.kills
+        ):
+            assert process.returncode == 0, f"unexpected service exit {process.returncode}"
 
 
 # Commission actual bounded authority once, then release journal ownership before any child is created.

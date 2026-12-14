@@ -125,6 +125,7 @@ async def positive_flow(
 # A real StopTransaction closes the independent peer only after the physical Stop command has arrived.
 async def report_actual_stop(test: ChargeRig, local: int) -> None:
     await asyncio.wait_for(test.rig.bench.remote_stop.wait(), 3)
+    assert test.rig.bench.stop_target == local
     assert test.rig.bench.firmware.current == 0
     reply = await test.rig.bench.call(
         test.charger,

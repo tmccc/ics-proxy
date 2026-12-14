@@ -1,0 +1,100 @@
+"""Exercise the simulated devices independently of the controller under test."""
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+
+from ics_proxy_core.commands import set_charging_profile
+from tests.peer_checks import CloudTransactions, finish_reader
+from tests.process_helpers import ServiceProcess
+from tests.prototype_firmware import Firmware
+
+
+def test_stop_requires_the_actual_charger_transaction():
+    device = Firmware()
+    device.active, device.requested_current = 17, 16
+    for wrong in (18, None, 17.0):
+        assert device.answer("RemoteStopTransaction", {"transactionId": wrong}) == {"status": "Rejected"}
+        assert device.current == 16
+    assert device.answer("RemoteStopTransaction", {"transactionId": 17}) == {"status": "Accepted"}
+    assert device.current == 0 and device.active == 17
+
+
+def test_profile_scope_and_units_cannot_be_silently_reinterpreted():
+    device = Firmware()
+    tx = set_charging_profile(1, "TxProfile", 6, 4, transaction_id=18)
+    assert device.answer("SetChargingProfile", tx)["status"] == "Rejected"
+    device.active = 17
+    assert device.answer("SetChargingProfile", tx)["status"] == "Rejected"
+    wrong = set_charging_profile(1, "ChargePointMaxProfile", 0, 3)
+    assert device.answer("SetChargingProfile", wrong)["status"] == "Rejected"
+    watts = set_charging_profile(0, "ChargePointMaxProfile", 6, 3)
+    watts["csChargingProfiles"]["chargingSchedule"]["chargingRateUnit"] = "W"
+    assert device.answer("SetChargingProfile", watts)["status"] == "NotSupported"
+    assert not device.profiles and device.effective_limit() == 32
+    assert device.answer("NoSuchAction", {})["status"] == "NotSupported"
+    device.active = 18
+    assert device.answer("SetChargingProfile", tx)["status"] == "Accepted"
+    assert device.effective_limit() == 6
+    assert device.answer("ClearChargingProfile", {"connectorId": 0})["status"] == "Unknown"
+    assert device.answer("ClearChargingProfile", {"chargingProfilePurpose": "TxProfile"})["status"] == "Accepted"
+    assert not device.profiles
+
+
+@pytest.mark.parametrize("action", ["MeterValues", "StopTransaction"])
+def test_backend_distinguishes_allocated_closed_and_replayed_ids(action):
+    cloud = CloudTransactions()
+    allocated = cloud.allocate("first", {"meterStart": 0})
+    assert cloud.allocate("first", {"meterStart": 0}) == allocated
+    report = {"transactionId": allocated}
+    cloud.check_report("meter", "MeterValues", report)
+    cloud.check_report("station", "MeterValues", {})
+    cloud.check_report("end", "StopTransaction", report)
+    new = cloud.allocate("second", {"meterStart": 10})
+    assert new != allocated
+    cloud.check_report("end", "StopTransaction", report)
+    with pytest.raises(AssertionError):
+        cloud.check_report("end", "StopTransaction", {"transactionId": new})
+    for invalid in (allocated, new + 1):
+        assert cloud.report_error("bad", action, {"transactionId": invalid})
+    with pytest.raises(ExceptionGroup, match="unexpected cloud reports"):
+        cloud.assert_reports()
+    assert cloud.open == {new}
+
+
+async def test_reader_failure_survives_teardown():
+    async def broken():
+        raise KeyError("unmatched reply")
+
+    reader = asyncio.create_task(broken())
+    await asyncio.wait({reader})
+    with pytest.raises(KeyError, match="unmatched reply"):
+        await finish_reader(reader)
+
+
+@pytest.mark.parametrize("hung", [False, True])
+async def test_process_fixture_rejects_failed_or_forced_shutdown(hung):
+    class Process:
+        returncode = None
+        pid = 1
+
+        def terminate(self):
+            if not hung:
+                self.returncode = 3
+
+        def kill(self):
+            self.returncode = -9
+
+        async def wait(self):
+            if self.returncode is None:
+                raise TimeoutError
+            return self.returncode
+
+    async def disconnect():
+        state.disconnected = True
+
+    state = SimpleNamespace(process=Process(), generation=1, kills=[], disconnect=disconnect)
+    with pytest.raises(AssertionError, match="unexpected service exit"):
+        await ServiceProcess.close(state)
+    assert state.disconnected and state.process.returncode == (-9 if hung else 3)

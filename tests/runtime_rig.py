@@ -18,6 +18,7 @@ from ics_proxy_core.engine.runtime import OfflineRuntime, RuntimeSettings
 from ics_proxy_core.engine.security import TRANSPORT_LOG, Admission
 from ics_proxy_core.engine.store import Journal
 from ics_proxy_core.frames import build_call, build_call_result
+from tests.peer_checks import CloudTransactions
 from tests.prototype_firmware import Firmware
 from tests.prototype_rig import BOOT
 
@@ -36,7 +37,7 @@ async def until(check: Callable[[], bool], timeout: float = 5) -> None:
             await asyncio.sleep(0.01)
 
 
-class Bench:
+class Bench(CloudTransactions):
     """One independent fake cloud and the actual supervisor, with configurable real peer replies."""
 
     # Allocate private real journal state; the only connection addresses are generated literal loopback ports.
@@ -56,6 +57,7 @@ class Bench:
         self.boot_status = "Accepted"
         self.boot_interval = 1
         self.drop_start = False
+        super().__init__()
         self.firmware = Firmware()
         self.runtime: OfflineRuntime | None = None
 
@@ -74,8 +76,11 @@ class Bench:
             elif frame[2] == "StartTransaction":
                 if self.drop_start:
                     continue
-                answer = {"transactionId": 9001, "idTagInfo": {"status": "Accepted"}}
+                answer = {"transactionId": self.allocate(frame[1], frame[3]), "idTagInfo": {"status": "Accepted"}}
             else:
+                if error := self.report_error(frame[1], frame[2], frame[3]):
+                    await connection.send(error)
+                    continue
                 answer = {}
             await connection.send(build_call_result(frame[1], answer))
 
@@ -128,3 +133,4 @@ class Bench:
         if self.runtime is not None:
             await self.runtime.close()
         self.store.close()
+        self.assert_reports()

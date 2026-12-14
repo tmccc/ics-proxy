@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
 
 from ics_proxy_core.engine.native_bounded import NativeBoundedSpec, capture_native_bounded_baseline
 from ics_proxy_core.engine.security import TRANSPORT_LOG
@@ -22,6 +23,7 @@ from ics_proxy_core.engine.store import fingerprint
 from ics_proxy_core.engine.trial_evidence import NativeObserver
 from ics_proxy_core.engine.trial_session import PreparedTrial, TrialSession, preflight, save_private
 from tests.handover_helpers import ORIGINAL, NativeVehiclePeer
+from tests.peer_checks import finish_reader
 from tests.prototype_rig import BOOT
 from tests.runtime_rig import FAST
 from tests.trial_helpers import config_files
@@ -56,8 +58,7 @@ class ConnectedBench:
             try:
                 yield charger
             finally:
-                reader.cancel()
-                await asyncio.gather(reader, return_exceptions=True)
+                await finish_reader(reader)
 
 
 # Capture the original connected closed baseline over real HTTP before changing the fake device's USER and route.
@@ -87,11 +88,27 @@ async def connected_bench(
     if time_zone is not None:
         original["timeZone"] = time_zone
     peer.configuration = copy.deepcopy(original)
-    native = await asyncio.start_server(peer.handle, "127.0.0.1", 0)
+    failures: list[Exception] = []
+
+    async def observe(handler, *args):
+        try:
+            await handler(*args)
+        except ConnectionClosed, ConnectionError, asyncio.IncompleteReadError:
+            # The proxy may close a connection while a simulated response is in progress.
+            return
+        except Exception as exc:
+            failures.append(exc)
+
+    native = await asyncio.start_server(lambda r, w: observe(peer.handle, r, w), "127.0.0.1", 0)
     rig: ConnectedBench | None = None
     try:
         async with serve(
-            bench.vendor, "127.0.0.1", 0, ssl=tls_contexts[0], subprotocols=["ocpp1.6"], logger=TRANSPORT_LOG
+            lambda ws: observe(bench.vendor, ws),
+            "127.0.0.1",
+            0,
+            ssl=tls_contexts[0],
+            subprotocols=["ocpp1.6"],
+            logger=TRANSPORT_LOG,
         ) as cloud:
             config, path = config_files(directory, listener_port, cloud.sockets[0].getsockname()[1])
             if station is not None or incoming_mode != "basic":
@@ -137,6 +154,9 @@ async def connected_bench(
                 await session.close()
         native.close()
         await native.wait_closed()
+        bench.assert_reports()
+        if failures:
+            raise ExceptionGroup("unexpected peer errors", failures)
 
 
 # Preserve native strategy binding through CLI preflight without changing the actual production route contract.

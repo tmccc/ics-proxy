@@ -14,6 +14,7 @@ class Firmware:
     # Begin with an ordinary 32 A single-phase charger and no session or profiles.
     def __init__(self, clock: Callable[[], datetime] | None = None) -> None:
         self.profiles: dict[int, dict[str, Any]] = {}
+        self.profile_connectors: dict[int, int] = {}
         self.plans: dict[int, dict[str, Any]] = {}
         self.active: int | None = None
         self.requested_current = 0.0
@@ -82,8 +83,22 @@ class Firmware:
     # Execute actual synthetic peer commands and retain their device-side effects.
     def answer(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
         if action == "SetChargingProfile":
-            profile = json.loads(json.dumps(payload["csChargingProfiles"]))
             try:
+                profile = json.loads(json.dumps(payload["csChargingProfiles"]))
+                purpose = profile["chargingProfilePurpose"]
+                connector = payload["connectorId"]
+                if type(connector) is not int or connector not in (0, 1):
+                    return {"status": "Rejected"}
+                if purpose == "ChargePointMaxProfile":
+                    if connector != 0:
+                        return {"status": "Rejected"}
+                elif purpose == "TxProfile":
+                    if connector != 1 or self.active is None or profile.get("transactionId") != self.active:
+                        return {"status": "Rejected"}
+                elif purpose != "TxDefaultProfile":
+                    return {"status": "Rejected"}
+                if profile["chargingSchedule"]["chargingRateUnit"] != "A":
+                    return {"status": "NotSupported"}
                 if (
                     profile["chargingProfileKind"] not in self.profile_kinds
                     or type(profile["stackLevel"]) is not int
@@ -101,6 +116,7 @@ class Firmware:
             except KeyError, ValueError, TypeError:
                 return {"status": "Rejected"}
             self.profiles[profile["chargingProfileId"]] = profile
+            self.profile_connectors[profile["chargingProfileId"]] = connector
         elif action == "GetConfiguration":
             keys = payload.get("key", list(self.configuration))
             return {
@@ -123,7 +139,21 @@ class Firmware:
                 },
             }
         elif action == "ClearChargingProfile":
-            existed = self.profiles.pop(payload["id"], None) is not None
+            keys = [
+                key
+                for key, profile in self.profiles.items()
+                if ("id" not in payload or payload["id"] == key)
+                and all(
+                    profile.get(field) == payload[field]
+                    for field in ("chargingProfilePurpose", "stackLevel")
+                    if field in payload
+                )
+                and ("connectorId" not in payload or payload["connectorId"] == self.profile_connectors.get(key))
+            ]
+            existed = bool(keys)
+            for key in keys:
+                del self.profiles[key]
+                self.profile_connectors.pop(key, None)
             # These two fault modes are separate hypotheses, not established iCS firmware semantics.
             if self.clear_mode == "all_profiles":
                 self.profiles.clear()
@@ -135,6 +165,9 @@ class Firmware:
                 }
             return {"status": "Accepted" if existed else "Unknown"}
         elif action == "RemoteStopTransaction":
+            target = payload.get("transactionId")
+            if type(target) is not int or target != self.active:
+                return {"status": "Rejected"}
             self.requested_current = 0.0
         elif action == "DataTransfer":
             data = json.loads(payload["data"])
@@ -144,4 +177,6 @@ class Firmware:
                 for plan_id in data:
                     self.plans.pop(plan_id, None)
             return {"status": "Accepted", "data": ""}
+        elif action not in ("RemoteStartTransaction", "TriggerMessage", "ChangeAvailability"):
+            return {"status": "NotSupported"}
         return {"status": "Accepted"}

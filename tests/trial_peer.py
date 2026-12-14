@@ -20,6 +20,7 @@ from ics_proxy_core.engine.trial_allocation import observe_history
 from ics_proxy_core.engine.trial_evidence import Evidence, Resource, native_profile_projection
 from ics_proxy_core.engine.trial_session import TrialSession
 from ics_proxy_core.frames import build_call, build_call_result
+from tests.peer_checks import CloudTransactions
 from tests.prototype_firmware import Firmware
 from tests.prototype_rig import BOOT
 from tests.trial_helpers import native_profile
@@ -35,11 +36,12 @@ def info(**changes: Any) -> dict[str, Any]:
     }
 
 
-class Bench:
+class Bench(CloudTransactions):
     """Device and backend own their own state; neither reads the proxy's receipt table to fabricate effects."""
 
     # Keep one fake physical device alive across proxy process/session replacements.
     def __init__(self) -> None:
+        super().__init__()
         self.firmware = Firmware()
         self.calls: list[list[Any]] = []
         self.sent_vendor_replies: list[list[Any]] = []
@@ -47,6 +49,7 @@ class Bench:
         self.cp, self.connection = "A", "Unplug"
         self.online = True
         self.remote_stop = asyncio.Event()
+        self.stop_target: int | None = None
         self.replies: dict[str, asyncio.Future[list[Any]]] = {}
         self.reader: asyncio.Task[None] | None = None
         self.received_profiles: list[int] = []
@@ -55,7 +58,6 @@ class Bench:
         self.composite_reply_delay = 0.0
         self.observation_failure = False
         self.history: list[dict[str, Any]] = []
-        self.next_vendor = 9000
         self.boot_on_probe = False
         self.auto_boots = 0
         self.before_reply: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None
@@ -107,11 +109,13 @@ class Bench:
             elif frame[2] == "Authorize":
                 answer = {"idTagInfo": info()}
             elif frame[2] == "StartTransaction":
-                self.next_vendor += 1
-                answer = {"transactionId": self.next_vendor, "idTagInfo": info()}
+                answer = {"transactionId": self.allocate(frame[1], frame[3]), "idTagInfo": info()}
             elif frame[2] == "Heartbeat":
                 answer = {"currentTime": "2030-01-01T00:00:00Z"}
             else:
+                if error := self.report_error(frame[1], frame[2], frame[3]):
+                    await connection.send(error)
+                    continue
                 answer = {}
             await connection.send(build_call_result(frame[1], answer))
             self.sent_vendor_replies.append([3, frame[1], copy.deepcopy(answer)])
@@ -134,6 +138,7 @@ class Bench:
                     payload["csChargingProfiles"]["chargingSchedule"]["chargingSchedulePeriod"][0]["limit"]
                 )
             elif action == "RemoteStopTransaction":
+                self.stop_target = payload["transactionId"]
                 self.remote_stop.set()
             if self.before_reply is not None:
                 await self.before_reply(action, payload)
@@ -158,10 +163,13 @@ class Bench:
         reply_timeout = 8 if action == "BootNotification" else 2
         answer = await asyncio.wait_for(future, reply_timeout)
         if answer[0] == 3 and action == "StartTransaction":
+            if self.firmware.active != answer[2]["transactionId"]:
+                self.remote_stop.clear()
+                self.stop_target = None
             self.firmware.active = answer[2]["transactionId"]
             if not any(row["transactionId"] == self.firmware.active for row in self.history):
                 self.history.append({"transactionId": self.firmware.active, "start": copy.deepcopy(payload)})
-        elif answer[0] == 3 and action == "StopTransaction":
+        elif answer[0] == 3 and action == "StopTransaction" and self.firmware.active == payload["transactionId"]:
             self.firmware.active = None
             self.firmware.requested_current = 0
             if self.cp == "C":
