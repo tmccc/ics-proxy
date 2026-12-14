@@ -161,6 +161,15 @@ while the report is pending preserves the recorded automatic Pause. A matching l
 allow automatic Return. If the report never arrives, the recorded Start stays pending until independent evidence
 supports [reconciliation](#reconcile-a-recorded-outcome). An owner-requested Pause still requires an owner action.
 
+If the proxy restarts during an outage charge, it keeps a matching automatic cutoff Pause through
+recovery. This requires the recorded session, owner intent, occurrence and charger timer acknowledgement
+to agree. A manual Pause takes precedence. Wait for any pending Pause to finish before changing the current.
+Changing current preserves the existing Pause reason even if the change rolls back.
+
+A rejected cutoff Stop can be retried promptly. After two refusals with verified zero and the same
+session, the proxy spaces further attempts from 30 seconds up to five minutes. The delay no longer applies
+when the zero proof is lost or the car draws power. This does not change the independent charger timer.
+
 The [overnight verification procedure](release-process.md#qualify-the-overnight-outage-schedule) covers
 direct observation of the charger’s cutoff while the proxy is offline.
 
@@ -215,6 +224,28 @@ saved status to identify what needs attention.
 | **Verifying previous session closure** | The proxy holds charging after an unplug until it verifies the previous session closed. The Control mode details name the session, show the Stop outcome, and report an unavailable iCS connection. If a manual intervention is needed, use **Pause charger** to request closure and wait for verified **Paused locally** before returning to app/schedule control. |
 | **Awaiting iCS acknowledgement** | The charger and proxy have confirmed closure and 0 A output. The proxy retains the Stop report for iCS. |
 | `command_outcome_unknown` or **Needs attention** after Start or Stop | Read the matching `incident` report above. For a Stop, choose `stop` for a local request or `vendor-stop` for a vendor-app request. Verify the charger’s actual state before acting on an uncertain result. |
+
+The following status details can help distinguish a wait for evidence from a control problem.
+
+- Check `closure_session_id`, `closure_age_seconds`, `closure_report_received` and `closure_next_action`
+  together. Following a rejected automatic unplug Stop, `owner_pause` means an explicit Pause can request
+  closure. After an unconfirmed Stop, check its outcome first. The proxy makes one automatic attempt per
+  unplugged session. A later confirmed session gets its own grace period after the earlier Stop report.
+- For `check_missing_stop_report`, compare the charge history and actual session with the named transaction.
+  Keep the charger held and retain the journal for inspection if the report never arrives. Idle readings,
+  a reconnect or another Pause cannot substitute for that report. Do not invent a Stop or edit the journal.
+- For `owner_release_unconfirmed`, verify charger state, inspect the failed Return and request a fresh
+  **Pause charger**. Wait for verified zero and closure and resolve any outstanding fault before asking
+  for Return again. There is no automatic retry of the failed Return.
+- For `start_next_action` set to `review_local_start`, inspect the original local Start using the
+  [reconciliation procedure](#reconcile-a-recorded-outcome). A conflicting Return is refused while that
+  expired Start is unbound. A new explicit Pause supersedes a previously parked Return.
+- `return_wait` identifies queued observations delaying Return. `cloud_report_delay` describes an unanswered
+  meter, status or Stop report. The proxy keeps delivery in order and retries the same report after a delay
+  starting at five seconds and doubling up to five minutes. Check vendor connectivity and acknowledgement
+  before attempting any recovery. A Start with an uncertain outcome has separate reconciliation rules.
+- `elapsed_clock_unavailable` means the status reader could not verify freshness using the host's elapsed
+  clock. Restore that clock and check for a fresh status publication before relying on the readings.
 
 In normal app or schedule operation, three unavailable or stale full supervision checks trigger a request for
 a 0 A hold. Timing depends on how long the checks take. A session can stay open at 0 A and resume when the
@@ -282,7 +313,9 @@ to app or schedule control.
 
 If `cloud_start_grant_expired` appears, the tag's temporary permission has expired while the charger's Start
 outcome is still outstanding. The proxy counts the grant's interval from dispatch using elapsed time within
-the running process. An accepted Start may still produce a delayed physical session, so use the supported
+the running process. After a restart it also checks elapsed time against the saved host boot and clock.
+Legacy grants and grants without this proof cannot confer permission after replacement. The original
+outcome remains outstanding. An accepted Start may still produce a delayed physical session, so use the supported
 `reconcile_managed_debt.py inspect --kind vendor-start` procedure when no matching session arrives. Verify the
 exact command's outcome independently before reconciling it.
 

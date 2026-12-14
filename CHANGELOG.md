@@ -2,8 +2,18 @@
 
 ## Unreleased
 
+## 0.3.0-rc13
+
 - Support a commissioned daily 23:30–05:30 plan during an iCS outage. Keep one occurrence across midnight
   and retain support for the existing 00:00–06:00 plan.
+- Preserve a verified automatic outage cutoff through restart and current changes. Keep an explicit
+  Pause in force and protect the exact session when a Start expires.
+- Space repeated cutoff Stop refusals at verified zero and give a later unplugged session its own grace period.
+- Keep the vendor connection usable when a report goes unanswered. Show delayed reports, closure evidence
+  and pending Return work. Accept late replies only for matching supported commands.
+- Preserve recovery of an expired unbound Start. Prevent a restart or clock change from extending a
+  temporary vendor grant. Retain all Pause receipts.
+- Strengthen transaction checks in the offline peers and verify hosted branch and tag runs separately.
 
 ## 0.3.0-rc12
 
