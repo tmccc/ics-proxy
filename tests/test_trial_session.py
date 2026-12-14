@@ -635,9 +635,10 @@ async def test_original_profile_blocks_fresh_trial_before_binding(tmp_path, tls,
     from tests.connected_rig import connected_bench
 
     async with connected_bench(tmp_path, tls, unused_tcp_port) as rig:
-        rig.bench.firmware.answer(
-            "SetChargingProfile", commands.set_charging_profile(1, commands.PURPOSE_TX, 32, 42, transaction_id=77)
+        rig.bench.firmware.retain_profile(
+            commands.set_charging_profile(1, commands.PURPOSE_TX, 32, 42, transaction_id=77)
         )
+        assert rig.bench.firmware.active is None and 42 in rig.bench.firmware.profiles
         native = await rig.prepared.observer.observe_handover()
         # Model an existing saved baseline without weakening the new profile-free capture function.
         rig.prepared.baseline = replace(rig.prepared.baseline, resources=native.physical.resources)
