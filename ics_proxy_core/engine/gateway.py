@@ -66,7 +66,7 @@ from .store import (
     encoded,
     fingerprint,
 )
-from .transient_delivery import defer_after_call_error
+from .transient_delivery import SILENCE_REPORTS, defer_after_call_error, defer_silent_report, silence_deferred
 from .transient_delivery import retry_deferred as report_retry_deferred
 from .vendor_read_recovery import recover_legacy_vendor_read
 
@@ -222,6 +222,7 @@ class Gateway:
         self._inbound = InboundCache(journal=journal)
         self._observations = ObservationReceipts(journal)
         self._start_retry_waits: dict[str, tuple[str, float]] = {}
+        self._silence_waits: dict[str, tuple[float, float]] = {}
         self._report_retry_waits: dict[str, tuple[float, float]] = {}
         self.failures: list[str] = []
 
@@ -1609,7 +1610,9 @@ class Gateway:
                         current = item
                         sent = False
                         received_reply: DeliveryReply | None = None
-                        await_late = can_send is not None and item.action == "StartTransaction"
+                        await_late = item.action in SILENCE_REPORTS or (
+                            can_send is not None and item.action == "StartTransaction"
+                        )
 
                         # Persist possible delivery inside the CALL gate, immediately before send.
                         def before_send() -> None:
@@ -1642,7 +1645,16 @@ class Gateway:
                             on_receive=received,
                             keep_late_reply=await_late,
                         )
-                    except UnavailableError:
+                    except UnavailableError as error:
+                        if (
+                            sent
+                            and received_reply is None
+                            and error.reason == "reply_timeout"
+                            and item.action in SILENCE_REPORTS
+                            and epoch == self._vendor_epoch
+                        ):
+                            self.decide(lambda: defer_silent_report(self.journal, item, self._silence_waits))
+                            return
                         if sent and received_reply is None and self._start_reply_window_open(item):
                             self.decide(lambda: self._interrupted_delivery(item, None, True))
                             raise RecoveryRequiredError("cloud Start is awaiting its original reply") from None
@@ -1747,7 +1759,10 @@ class Gateway:
         item = outcome.item
         if outcome.reply is not None:
             self.journal.outcomes.retain_delivery(outcome.reply)
+        elif silence_deferred(self.journal, item, self._silence_waits):
+            return None
         elif item.state == "inflight" and item.action != "StartTransaction":
+            self.vendor.retire_reply(item.token)
             # A failed cleanup write can retain an unanswered retryable head in this process too.
             with self.journal.atomic():
                 if (
@@ -1797,6 +1812,8 @@ class Gateway:
         if received_reply is not None:
             self.journal.outcomes.capture_delivery(item, received_reply)
         elif sent:
+            if item.action in SILENCE_REPORTS:
+                self.vendor.retire_reply(item.token)
             try:
                 with self.journal.atomic():
                     self.journal.db.execute(

@@ -39,6 +39,9 @@ def queued_known_stops(journal: Journal) -> bool:
         and not journal.db.execute(
             "SELECT 1 FROM transient_delivery_retries JOIN outbox USING(token) WHERE action='StopTransaction' LIMIT 1"
         ).fetchone()
+        and not journal.db.execute(
+            "SELECT 1 FROM report_timeouts JOIN outbox USING(token) WHERE action='StopTransaction' LIMIT 1"
+        ).fetchone()
         and _known_stops(journal, ("queued",))
     )
 

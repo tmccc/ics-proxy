@@ -228,6 +228,12 @@ class Journal:
             CREATE TABLE IF NOT EXISTS transient_delivery_retries(
                 token TEXT PRIMARY KEY REFERENCES outbox(token) ON DELETE CASCADE,
                 identity TEXT NOT NULL, errors INTEGER NOT NULL, next_epoch REAL NOT NULL, reply_digest TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS report_timeouts(
+                token TEXT PRIMARY KEY REFERENCES outbox(token) ON DELETE CASCADE,
+                identity TEXT NOT NULL, attempts INTEGER NOT NULL, first_epoch REAL NOT NULL, next_epoch REAL NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS retire_report_timeout AFTER INSERT ON delivery_replies BEGIN
+                DELETE FROM report_timeouts WHERE token=NEW.token;
+            END;
             CREATE TRIGGER IF NOT EXISTS retire_delivery_reply AFTER UPDATE OF state ON outbox
                 WHEN NEW.state!='inflight' BEGIN DELETE FROM delivery_replies WHERE token=NEW.token; END;
             CREATE TABLE IF NOT EXISTS mutations(

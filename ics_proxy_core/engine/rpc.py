@@ -336,6 +336,10 @@ class Peer:
             self.decide(finish, priority=priority)
 
     # The matching reply and retirement of its window are one decision turn.
+    def retire_reply(self, wire: str) -> None:
+        self._finish_late_receiver(wire)
+
+    # Remove exactly one pending window and report any received evidence before closing its owner.
     def _finish_late_receiver(self, wire: str, answer: Frame | None = None) -> None:
         receiver = self._late_receivers.get(wire)
         if receiver is None:
@@ -612,6 +616,7 @@ class Peer:
         self._pending[unique_id] = future
         dispatched = False
         processing_reply = False
+        awaiting_reply = False
         owner_wire: OwnerWire | None = None
         try:
             actual = self.decide(payload, priority=priority) if callable(payload) else payload
@@ -674,6 +679,7 @@ class Peer:
                     self.decide(lambda: sent(action), priority=priority)
                 if not future.done():
                     self.diagnostics.phase = "awaiting_reply"
+                awaiting_reply = True
                 answer = await future
                 processing_reply = True
                 result = self.decide(lambda: self._accept_reply(action, actual, answer, on_reply), priority=priority)
@@ -697,6 +703,8 @@ class Peer:
             if isinstance(error, UnavailableError):
                 raise
             detail = "peer outcome is unconfirmed" if dispatched else "request was not sent; outgoing validation failed"
+            if awaiting_reply and not processing_reply and isinstance(error, TimeoutError) and future.cancelled():
+                raise UnavailableError(detail, reason="reply_timeout") from error
             raise UnavailableError(detail) from error
         finally:
             self.diagnostics.interrupted()

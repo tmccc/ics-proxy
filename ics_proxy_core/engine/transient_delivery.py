@@ -111,3 +111,83 @@ def retry_deferred(journal: Journal, item: Delivery, waits: dict[str, tuple[floa
     waits.clear()
     waits[item.token] = next_epoch, time.monotonic() + remaining
     return remaining > 0
+
+
+# Only these already retryable reports can wait on a silent connection. Start has its own ambiguity rules.
+SILENCE_REPORTS = frozenset(("MeterValues", "StatusNotification", "StopTransaction"))
+MAX_SILENCE_INTERVAL = 300.0
+
+
+# Bind both the local report and its translated vendor transaction to the original delivery token.
+def _sent_identity(journal: Journal, item: Delivery) -> str:
+    vendor = journal.vendor_id(item.transaction) if item.transaction is not None else None
+    return fingerprint((item.token, item.action, item.payload, item.transaction, vendor))
+
+
+# Keep retrying the head, with a bounded delay even during a prolonged partial outage.
+def _silence_delay(attempts: int) -> float:
+    return min(MAX_SILENCE_INTERVAL, RETRY_INTERVAL * (1 << min(10, attempts - 1)))
+
+
+# A missing answer is not a correlated InternalError. Leave the original report inflight for late evidence.
+def defer_silent_report(journal: Journal, item: Delivery, waits: dict[str, tuple[float, float]]) -> None:
+    with journal.atomic():
+        if item.action not in SILENCE_REPORTS or journal.next_delivery() != replace(item, state="inflight"):
+            raise RecoveryRequiredError("unanswered report no longer owns the sent head")
+        identity = _sent_identity(journal, item)
+        now = time.time()
+        row = journal.db.execute("SELECT * FROM report_timeouts WHERE token=?", (item.token,)).fetchone()
+        if row is not None and row["identity"] != identity:
+            raise RecoveryRequiredError("unanswered cloud report changed")
+        attempts, first = (row["attempts"] + 1, row["first_epoch"]) if row else (1, now)
+        delay = _silence_delay(attempts)
+        journal.db.execute(
+            "INSERT OR REPLACE INTO report_timeouts VALUES(?,?,?,?,?)",
+            (item.token, identity, attempts, first, now + delay),
+        )
+    waits.clear()
+    waits[item.token] = now + delay, time.monotonic() + delay
+
+
+# Preserve the exact wait through reconnect and reconstruct it once on restart, bounding a backward wall step.
+def silence_deferred(journal: Journal, item: Delivery, waits: dict[str, tuple[float, float]]) -> bool:
+    if item.action not in SILENCE_REPORTS or item.state not in ("queued", "inflight"):
+        return False
+    row = journal.db.execute("SELECT * FROM report_timeouts WHERE token=?", (item.token,)).fetchone()
+    if row is None:
+        waits.clear()
+        return False
+    attempts, due = row["attempts"], row["next_epoch"]
+    if (
+        type(attempts) is not int
+        or attempts < 1
+        or type(due) not in (int, float)
+        or not math.isfinite(due)
+        or row["identity"] != _sent_identity(journal, item)
+    ):
+        raise RecoveryRequiredError("invalid unanswered cloud report binding")
+    previous = waits.get(item.token)
+    if previous is None or previous[0] != due:
+        remaining = min(max(0.0, due - time.time()), _silence_delay(attempts))
+        waits.clear()
+        waits[item.token] = due, time.monotonic() + remaining
+    return time.monotonic() < waits[item.token][1]
+
+
+# Only publish a bounded summary of the oldest outstanding report. No identifiers or meter data leave the owner.
+def report_delay(journal: Journal) -> dict[str, object] | None:
+    row = journal.db.execute(
+        "SELECT action,attempts,first_epoch,next_epoch FROM report_timeouts JOIN outbox USING(token) "
+        "WHERE seq=(SELECT min(seq) FROM outbox)"
+    ).fetchone()
+    if row is None:
+        return None
+    now = time.time()
+    return {
+        "action": row["action"],
+        "outcome": "reply_timeout",
+        "timeouts": row["attempts"],
+        "age_seconds": max(0, int(now - row["first_epoch"])),
+        "retry_in_seconds": max(0, math.ceil(min(MAX_SILENCE_INTERVAL, row["next_epoch"] - now))),
+        "persistent": row["attempts"] >= 3,
+    }

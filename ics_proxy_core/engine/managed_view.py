@@ -25,6 +25,7 @@ from .native_history import (
 )
 from .store import Journal
 from .supervision import ControlProof, HealthVerdict, PollStatus
+from .transient_delivery import report_delay
 
 if TYPE_CHECKING:
     from .managed import ManagedController
@@ -511,15 +512,19 @@ def control_mode(status: dict[str, Any], pending_fault: str | None, *, fresh: bo
 
 
 # Read the lifecycle and observation backlogs from the same journal snapshot.
-def delivery_counts(journal: Journal) -> dict[str, int | None]:
+def delivery_counts(journal: Journal) -> dict[str, Any]:
     try:
         lifecycle, observations = journal.db.execute(
             "SELECT count(*) FILTER (WHERE action IN ('StartTransaction','StopTransaction')), "
             "count(*) FILTER (WHERE action NOT IN ('StartTransaction','StopTransaction')) FROM outbox"
         ).fetchone()
+        delay = report_delay(journal)
     except sqlite3.Error:
-        lifecycle = observations = None
-    return {"pending_lifecycle_events": lifecycle, "pending_observations": observations}
+        lifecycle = observations = delay = None
+    result: dict[str, Any] = {"pending_lifecycle_events": lifecycle, "pending_observations": observations}
+    if delay is not None:
+        result["cloud_report_delay"] = delay
+    return result
 
 
 # Apply newer intent and refresh live availability without promoting stale poll evidence to current authority.
@@ -697,6 +702,7 @@ def refresh_for_read(c: ManagedController, published: dict[str, Any]) -> dict[st
     else:
         result["overnight_start_blocker"] = clock_blocker
     result["control_mode"] = control_mode(result, pending_fault if supervising else None, fresh=fresh)
+    result.pop("cloud_report_delay", None)
     result.update(delivery_counts(j))
     result["sessions"] = session_history(j)
     # Refresh active diagnostics from the same live view and keep the poll's recorded reporting history.
