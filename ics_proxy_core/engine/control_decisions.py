@@ -722,6 +722,15 @@ class ControlDecisions:
     def current_refusal(self, current: ManagedCurrentLimits, native: HandoverEvidence | None) -> str | None:
         return current_refusal(current, native)
 
+    # A selection can advance the revision at admission and again on rollback. Neither
+    # transition may turn a manual Pause into an automatic one or lose a current outage hold.
+    def _current_intent(self, requests: ManagedRequests, intent: ControlIntent, mode: str) -> ControlIntent:
+        automatic = requests.offline_pause_current(intent)
+        updated = write_intent(self.journal, intent, mode)
+        if automatic:
+            record_automatic_pause(self.journal, updated, automatic_pause_cause(self.journal, intent))
+        return updated
+
     # Idempotency binds the complete current argument as well as the request identifier, action and observed revision.
     def accept_current(
         self, current: ManagedCurrentLimits, identifier: str, revision: int, current_a: int
@@ -748,10 +757,7 @@ class ControlDecisions:
         # This verified idle sample already saw these attempts, regardless of when their records were created.
         prior_attempts = [attempt_key(record) for record in native.history if record["transactionId"] == -1]
         with j.atomic():
-            automatic_pause = c.requests.offline_pause_current(intent)
-            expected = write_intent(j, intent, intent.mode)
-            if automatic_pause:
-                record_automatic_pause(j, expected, automatic_pause_cause(j, intent))
+            expected = self._current_intent(c.requests, intent, intent.mode)
             j.current_change.accept(
                 identifier, value, previous_value, intent, j.get("next_transaction"), prior_attempts
             )
@@ -877,7 +883,7 @@ class ControlDecisions:
         else:
             with j.atomic():
                 if outcome is CurrentFailure.HOLD_IDLE:
-                    write_intent(j, intent, "paused")
+                    self._current_intent(c.requests, intent, "paused")
                     self._claim_internal_pause(c, "current", identifier)
                 control = j.get("control", {})
                 if control.get("inhibit") is True and j.current_change.read().identifier == identifier:
@@ -974,7 +980,7 @@ class ControlDecisions:
                 self.cancel_current_overlap(worker, change["id"], previous, "process_replaced")
                 return
             with self.journal.atomic():
-                write_intent(self.journal, intent, "paused")
+                self._current_intent(controller.requests, intent, "paused")
                 self._claim_internal_pause(controller, "current", change["id"])
                 control = self.journal.get("control")
                 self.journal.control.project(control, resume_limit=previous)

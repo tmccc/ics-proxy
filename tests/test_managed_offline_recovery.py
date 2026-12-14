@@ -28,7 +28,7 @@ from ics_proxy_core.engine.store import RecoveryRequiredError
 from tests.charge_rig import ChargeRig
 from tests.current_rig import adjustable, locally_ready, select
 from tests.handover_helpers import crash
-from tests.managed_rig import OwnerBench, healthy, managed_session, starts
+from tests.managed_rig import OwnerBench, healthy, introduced, managed_session, starts
 from tests.peer_mutation_helpers import matches_operation
 from tests.prototype_rig import BOOT, START
 from tests.runtime_rig import until
@@ -135,7 +135,8 @@ async def replacement_offline(
                         profile_index,
                     )
             finally:
-                controller.request_stop()
+                if not replacement.closed:
+                    controller.request_stop()
                 await controller.current.close()
                 await controller.charging.close()
                 if controller.pause_task is not None:
@@ -774,3 +775,68 @@ async def test_current_selection_preserves_the_automatic_outage_pause(
         assert j.get(OFFLINE_PAUSE) is None and restored["station_ceiling_a"] == 24
         assert j.get(AUTOMATIC_PAUSE_CAUSE) is None
         assert not starts(test.rig)
+
+
+@pytest.mark.parametrize("interruption", ["failed-read", "replacement", "owner-pause"])
+async def test_unsuccessful_current_change_preserves_only_automatic_return(
+    tmp_path, tls, unused_tcp_port, monkeypatch, interruption
+):
+    async with replacement_offline(tmp_path, tls, unused_tcp_port, monkeypatch) as recovery:
+        b = recovery.test
+        c = b.controller
+        await local_boot(recovery)
+        assert (await locally_ready(c))["local_hold_verified"]
+        assert c.requests.offline_pause_current(c.requests.intent())
+        if interruption == "owner-pause":
+            c.command(uuid.uuid4().hex, "pause", c.requests.intent().revision)
+            await c.pause_task
+            await locally_ready(c)
+
+        async def verify(controller):
+            paused = controller.requests.intent()
+            expected = interruption != "owner-pause"
+            assert controller.requests.offline_pause_current(paused) is expected
+            assert controller.requests.receipt(request)["state"] in ("uncertain", "failed")
+            assert controller.current.selected() == 16
+            assert b.rig.bench.firmware.effective_limit() == 0
+            restored = await healthy(controller)
+            assert restored["station_ceiling_a"] == (16 if expected else 0)
+            assert controller.requests.intent().mode == ("app" if expected else "paused")
+            assert not starts(b.rig)
+
+        if interruption == "replacement":
+            request = uuid.uuid4().hex
+            c.command(request, "set_current", c.requests.intent().revision, current_a=24)
+            c.current.worker.cancel()
+            await asyncio.gather(c.current.worker, return_exceptions=True)
+            assert b.session.journal.current_change.read().selecting
+            await crash(b.session)
+            fresh = managed_session(b.rig)
+            await fresh.start()
+            try:
+                rc = ManagedController(fresh)
+                async with b.rig.charger(fresh) as charger:
+                    await introduced(b.rig, fresh, charger, "after-current-loss")
+                    await verify(rc)
+            finally:
+                await fresh.close()
+        else:
+            original = c.native.read
+            refused = False
+
+            async def fail_once(**kwargs):
+                nonlocal refused
+                if kwargs.get("closed") and not refused:
+                    refused = True
+                    raise UnavailableError("one unavailable verification")
+                return await original(**kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(c.native, "read", fail_once)
+                request = await select(b, 24)
+            assert refused
+            await locally_ready(c)
+            transport = b.session.runtime.transport
+            transport.config = replace(transport.config, vendor_url=recovery.original_vendor_url)
+            await until(lambda: b.session.runtime.vendor_registered)
+            await verify(c)
