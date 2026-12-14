@@ -69,11 +69,13 @@ class CloudTransactions:
 
 async def finish_reader(reader: asyncio.Task[None]) -> None:
     """Surface a failed reader even if it finished before teardown started."""
+    owner = asyncio.current_task()
+    pending = owner.cancelling() if owner else 0
     reader.cancel()
     try:
         await reader
     except asyncio.CancelledError:
-        if not reader.cancelled():
+        if not reader.cancelled() or (owner and owner.cancelling() > pending):
             raise
     except ConnectionClosed:
         # Crash and reconnect scenarios intentionally retire an open WebSocket.

@@ -113,3 +113,27 @@ async def test_process_fixture_rejects_failed_or_forced_shutdown(hung):
     with pytest.raises(AssertionError, match="unexpected service exit"):
         await ServiceProcess.close(state)
     assert state.disconnected and state.process.returncode == (-9 if hung else 3)
+
+
+# Intent: preserve cancellation of a fixture owner while it waits for the peer reader to finish.
+# Why: the reader and its caller can both receive cancellation during the same cleanup.
+async def test_reader_teardown_preserves_caller_cancellation():
+    started, retiring = asyncio.Event(), asyncio.Event()
+
+    # Stay in cleanup until the outer cancellation also reaches this reader.
+    async def read():
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            retiring.set()
+            await asyncio.Future()
+
+    reader = asyncio.create_task(read())
+    await started.wait()
+    owner = asyncio.create_task(finish_reader(reader))
+    await asyncio.wait_for(retiring.wait(), 2)
+    owner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    assert reader.cancelled()
