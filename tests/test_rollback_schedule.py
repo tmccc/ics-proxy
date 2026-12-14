@@ -116,6 +116,7 @@ async def test_schedule_recommissioned_backup(
     backup = archive / "backup.sqlite"
     shutil.copy2(config.journal, backup)
 
+    # Check that inspecting either a valid or a damaged backup leaves its bytes and directory untouched.
     def inspect():
         before = backup.read_bytes()
         result = check_rollback_backup(config, backup)

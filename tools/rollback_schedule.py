@@ -153,6 +153,7 @@ def admission_matches(meta: dict[str, Any], change: dict[str, Any]) -> bool:
     )
 
 
+# Bind the recorded schedule change to the verified Pause, original admission and exact charger plan.
 def commissioned(db: sqlite3.Connection, meta: dict[str, Any], change: dict[str, Any]) -> bool:
     if set(change) != COMMISSIONED or set(change["previous"]) != PREVIOUS or change["source"] != "verified_cloud_plan":
         return False
