@@ -306,8 +306,7 @@ def test_synthetic_clear_hypotheses_remain_distinct(mode: str) -> None:
     firmware = Firmware()
     firmware.active = 77
     for identifier, transaction in ((42, 77), (43, 78)):
-        firmware.answer(
-            "SetChargingProfile",
+        firmware.retain_profile(
             commands.set_charging_profile(1, commands.PURPOSE_TX, 6, identifier, transaction_id=transaction),
         )
     firmware.answer("SetChargingProfile", commands.set_charging_profile(0, commands.PURPOSE_CHARGE_POINT_MAX, 6, 7001))

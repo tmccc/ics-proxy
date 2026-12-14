@@ -172,14 +172,14 @@ class Bench(CloudTransactions):
         elif answer[0] == 3 and action == "StopTransaction":
             # A delayed report can follow native closure. It must never clear a newer active session.
             local = payload["transactionId"]
+            if self.firmware.active in (None, local):
+                self.firmware.active = None
+                self.firmware.requested_current = 0
+                if self.cp == "C":
+                    self.cp, self.connection = "B", "Plug"
             for row in self.history:
                 if row["transactionId"] == local and "stop" not in row:
                     row["stop"] = copy.deepcopy(payload)
-                    if self.firmware.active in (None, local):
-                        self.firmware.active = None
-                        self.firmware.requested_current = 0
-                        if self.cp == "C":
-                            self.cp, self.connection = "B", "Plug"
         return answer
 
     # A new authenticated charger socket represents the same independent physical device after proxy restart.
