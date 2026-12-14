@@ -92,6 +92,7 @@ async def test_process_cut_at_forwarded_start_reply(tmp_path, model_tls, monkeyp
                 )
             )
             assert status["vendor_write_uncertain"] == 1 and not status["can_start"]
+            child.expect_uncertain_shutdown()
             assert bench.firmware.effective_limit() == 0
         assert len(starts(child.rig)) == 1
 

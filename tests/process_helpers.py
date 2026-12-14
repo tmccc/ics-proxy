@@ -317,7 +317,15 @@ class ServiceProcess:
             await self.collector
         self.socket = self.reader = self.collector = None
 
-    # Only a deliberate kill recorded by this fixture can end a generation abnormally.
+    # A deliberate crash test may leave an unresolved Start or an unclosed transaction.
+    # Require the service to report that exact consequence on this generation.
+    uncertain_shutdown = None
+
+    def expect_uncertain_shutdown(self):
+        assert self.process.returncode is None
+        self.uncertain_shutdown = self.process
+
+    # Fail on a timeout, an unexpected exit or a missing, stale or contradictory final status.
     async def close(self):
         process = self.process
         if process is not None and process.returncode is None:
@@ -331,7 +339,12 @@ class ServiceProcess:
         if process is not None and not any(
             k["generation"] == self.generation and k["pid"] == process.pid for k in self.kills
         ):
-            assert process.returncode == 0, f"unexpected service exit {process.returncode}"
+            uncertain = getattr(self, "uncertain_shutdown", None) is process
+            assert process.returncode == (2 if uncertain else 0), f"unexpected service exit {process.returncode}"
+            if uncertain:
+                status = json.loads(self.rig.prepared.config.journal.with_suffix(".status.json").read_text())
+                assert status["pid"] == process.pid and status["running"] is False
+                assert status["state"] == "stopped" and status["shutdown_uncertain"] is True
 
 
 # Commission actual bounded authority once, then release journal ownership before any child is created.

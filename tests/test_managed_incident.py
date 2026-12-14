@@ -120,6 +120,7 @@ async def cut_and_restart(tmp, model_tls, ports, monkeypatch, boundary, selected
         assert child.durable()["metadata"]["local_start_receipt"] == before_report["metadata"]["local_start_receipt"]
         assert child.durable()["requests"] == before_report["requests"]
         assert starts(child.rig) == frames
+        child.expect_uncertain_shutdown()
         assert len(child.kills) == 1
         assert learned["journal"]["request"]["request"] != identifier
         assert identifier not in json.dumps(learned) and before["ticket"] not in json.dumps(learned)
@@ -234,6 +235,7 @@ async def test_incident_retains_late_reply_and_newer_pause(tmp_path, model_tls, 
         assert learned["journal"]["start"]["saved_reply"] == "accepted"
         assert learned["journal"]["start"]["authority_published"] is False
         assert starts(child.rig) == frames
+        child.expect_uncertain_shutdown()
         save_private(tmp_path / "late-incident-report.json", learned)
 
 
