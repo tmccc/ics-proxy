@@ -79,12 +79,12 @@ async def test_ordinary_issued_start_exact_recovery(tmp_path, tls, unused_tcp_po
         status = await c.tick()
         assert not status["local_hold_verified"] and not status["owner_control_enabled"]
         returned = uuid.uuid4().hex
-        c.command(returned, "app_control", c.requests.intent().revision)
+        # The command deadline has elapsed. A parked Return would now obstruct the exact recovery below.
+        with pytest.raises(RecoveryRequiredError, match="unbound"):
+            c.command(returned, "app_control", c.requests.intent().revision)
         await c.tick()
-        assert c.requests.receipt(returned)["state"] in ("accepted", "running")
+        assert c.requests.receipt(returned)["state"] == "not_found"
         assert c.requests.intent().mode == "paused" and rig.bench.firmware.effective_limit() == 0
-        await pause(c)
-        assert c.requests.receipt(returned)["state"] == "failed"
         strategy = strategy_file(rig, tmp_path)
         config, port = tmp_path / "trial.json", rig.prepared.observer.port
         await c.charging.close()

@@ -115,11 +115,15 @@ class ManagedCharging:
     # A parked Return would add a second unfinished request and preclude exact local Start recovery.
     def expired_unbound_start(self) -> bool:
         j, state = self.journal, self.state()
+        # A Pause also marks an in-flight Start as stopping. Only an elapsed hard deadline opens reconciliation.
+        deadline = state.get("hard_deadline_epoch")
         if (
             state.get("kind") != "normal"
             or state.get("source") != "local"
-            or state.get("expired_normal") is not True
-            or state.get("state") not in ("stopping", "expired")
+            or not isinstance(deadline, (int, float))
+            or isinstance(deadline, bool)
+            or not 0 < deadline <= time.time()
+            or state.get("state") not in ("stopping", "expired", "interrupted", "awaiting_power")
             or state.get("local_transaction") is not None
             or j.get("control", {}).get("start_pending") is not True
             or j.active() is not None
