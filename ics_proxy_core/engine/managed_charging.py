@@ -777,7 +777,7 @@ class ManagedCharging:
                 await asyncio.wait_for(self.changed.wait(), remaining)
             except TimeoutError:
                 continue
-            except sqlite3.Error:
+            except sqlite3.Error, UnavailableError, SecurityError:
                 await self._hold_timed_cutoff(lease)
                 await asyncio.sleep(0.1)
             except RecoveryRequiredError, DeniedError:
@@ -794,7 +794,7 @@ class ManagedCharging:
                 priority=CommandPriority.RESTRICT,
             ):
                 await c.ensure_pause_zero()
-        except sqlite3.Error, RecoveryRequiredError, DeniedError:
+        except sqlite3.Error, RecoveryRequiredError, DeniedError, UnavailableError, SecurityError, TimeoutError:
             pass  # The deadline retries the exact hold and bookkeeping on its next turn.
 
     # Decide expiry in one restrictive turn and keep the existing work bound to the same lease.

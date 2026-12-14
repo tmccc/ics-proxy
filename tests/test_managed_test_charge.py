@@ -780,3 +780,31 @@ async def test_local_test_selects_currently_allowed_tag_without_erasing_expired_
             == before
         )
         assert gateway.auth_info.get("A_EXPIRED")["status"] == "Expired"
+
+
+# Intent: interrupt expiry once at the restrictive decision boundary without running another supervision poll.
+# Why: a transient refusal must not abandon the one-shot deadline task or renew the charge.
+@pytest.mark.parametrize("failure", [charge_tests.UnavailableError, charge_tests.SecurityError])
+async def test_timed_deadline_observes_a_failed_decision(tmp_path, tls, unused_tcp_port, monkeypatch, failure):
+    async with ready(tmp_path, tls, unused_tcp_port, monkeypatch, duration=0.4) as test:
+        c = test.controller
+        c.command(uuid.uuid4().hex, "start_test", 0)
+        await c.charging.settle()
+        local = await positive_flow(test)
+        await healthy(c)
+        timer = c.charging.timer
+        expire = c.charging._expire
+        calls = []
+
+        # Model a single transient decision failure before the ordinary owner retry.
+        def refuse(lease):
+            calls.append(lease.identifier)
+            if len(calls) == 1:
+                raise failure("synthetic expiry failure")
+            return expire(lease)
+
+        monkeypatch.setattr(c.charging, "_expire", refuse)
+        await asyncio.wait_for(asyncio.shield(timer), 4)
+        assert len(calls) == 2 and len(set(calls)) == 1
+        assert (await actual_stop(test, local))["local_hold_verified"]
+        assert len(starts(test.rig)) == 1 and test.rig.bench.firmware.effective_limit() == 0
