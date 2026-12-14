@@ -777,6 +777,8 @@ async def test_current_selection_preserves_the_automatic_outage_pause(
         assert not starts(test.rig)
 
 
+# Intent: Fail a selection during an automatic or explicit Pause.
+# Why: Only the automatic hold should resume its previous ceiling on recovery.
 @pytest.mark.parametrize("interruption", ["failed-read", "replacement", "owner-pause"])
 async def test_unsuccessful_current_change_preserves_only_automatic_return(
     tmp_path, tls, unused_tcp_port, monkeypatch, interruption
@@ -792,6 +794,7 @@ async def test_unsuccessful_current_change_preserves_only_automatic_return(
             await c.pause_task
             await locally_ready(c)
 
+        # Check the replacement or original controller against the same physical and durable facts.
         async def verify(controller):
             paused = controller.requests.intent()
             expected = interruption != "owner-pause"
@@ -824,6 +827,7 @@ async def test_unsuccessful_current_change_preserves_only_automatic_return(
             original = c.native.read
             refused = False
 
+            # Fail just the worker's first closed-session verification.
             async def fail_once(**kwargs):
                 nonlocal refused
                 if kwargs.get("closed") and not refused:

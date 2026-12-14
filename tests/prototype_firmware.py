@@ -80,6 +80,12 @@ class Firmware:
     def current(self) -> float:
         return min(self.requested_current, self.effective_limit())
 
+    # Inventory captured from an earlier session can include a TxProfile for a now-closed transaction.
+    def retain_profile(self, payload: dict[str, Any]) -> None:
+        profile = json.loads(json.dumps(payload["csChargingProfiles"]))
+        self.profiles[profile["chargingProfileId"]] = profile
+        self.profile_connectors[profile["chargingProfileId"]] = payload["connectorId"]
+
     # Execute actual synthetic peer commands and retain their device-side effects.
     def answer(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
         if action == "SetChargingProfile":

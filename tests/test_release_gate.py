@@ -135,6 +135,8 @@ def test_the_newest_run_of_a_check_decides() -> None:
     assert gate.evaluate([{**skipped, "id": 4}, passed])[0] == "fail"
 
 
+# Intent: Check the main and tag push independently in both run orders.
+# Why: One successful ref must never mask the other ref's failure.
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("outcome", ["failure", "cancelled", "pending", "missing", "success"])
 def test_main_and_tag_have_independent_results(monkeypatch, reverse, outcome):
@@ -160,6 +162,8 @@ def test_main_and_tag_have_independent_results(monkeypatch, reverse, outcome):
         assert gate.main(["example/ics-proxy", sha, "--tag", tag]) == (0 if expected == "pass" else 1)
 
 
+# Intent: Select the latest attempt within each exact ref.
+# Why: An earlier pass cannot qualify a newer failure.
 def test_latest_attempt_is_scoped_to_its_ref():
     tag = dict(_run("checks", conclusion="failure"), id=100, head_branch="v0.3.0-rc13", run_attempt=1)
     main = dict(_run("checks"), id=101, head_branch="main")

@@ -1886,13 +1886,19 @@ async def test_cutoff_cannot_stop_replacement_while_reading_native(tmp_path, tls
             assert not stops(bench)
 
 
-# Retiring an old timer requires Stop. After genuine closure the original automatic Pause can recover.
+# Intent: Replace the proxy on each type of London night during an armed outage session.
+# Why: A retired timer requires Stop and only the same automatic Pause can later recover.
+@pytest.mark.parametrize(
+    "midnight",
+    [MIDNIGHT, datetime(2026, 3, 29, tzinfo=ZONE).timestamp(), datetime(2026, 10, 25, tzinfo=ZONE).timestamp()],
+    ids=["ordinary", "spring-forward", "fall-back"],
+)
 @pytest.mark.parametrize("after", ["online", "next-evening", "newer-pause", "wrong-proof"])
 async def test_replacement_during_evening_outage_retains_only_its_automatic_pause(
-    tmp_path, tls, unused_tcp_port, monkeypatch, after
+    tmp_path, tls, unused_tcp_port, monkeypatch, after, midnight
 ):
     monkeypatch.setitem(ORIGINAL_PLAN, "startTime", 1410)
-    start = MIDNIGHT - 1800
+    start = midnight - 1800
     async with overnight(tmp_path, tls, unused_tcp_port, monkeypatch, charger_cutoff=True) as (rig, clock):
         clock.step_wall(start - 1)
         async with connection(rig, "evening-before-loss") as test:
@@ -1900,7 +1906,7 @@ async def test_replacement_during_evening_outage_retains_only_its_automatic_paus
             j = test.session.journal
             occurrence = j.get(LOCAL_SCHEDULE_OCCURRENCE)
             assert occurrence["charger_cutoff_armed"]["local"] == local
-            clock.now = MIDNIGHT + 600
+            clock.now = midnight + 600
             if after == "newer-pause":
                 test.controller.command(uuid.uuid4().hex, "pause", test.controller.requests.intent().revision)
                 await test.controller.pause_task
@@ -1919,12 +1925,12 @@ async def test_replacement_during_evening_outage_retains_only_its_automatic_paus
             assert len(starts(rig)) == 1
             assert c.requests.offline_pause_current(c.requests.intent()) == (after in ("online", "next-evening"))
             if after == "next-evening":
-                clock.now = start + 86400
+                clock.now = datetime.fromtimestamp(midnight, ZONE).replace(hour=23, minute=30).timestamp()
                 await status(replacement, lambda view: len(starts(rig)) == 2)
                 assert j.get(LOCAL_SCHEDULE_OCCURRENCE)["request"] != occurrence["request"]
                 assert rig.bench.firmware.effective_limit() == 0
                 return
-            clock.now = MIDNIGHT + 9 * 3600
+            clock.now = midnight + 9 * 3600
             rig.bench.vendor_available = True
             await until(lambda: replacement.session.runtime.vendor_registered and j.next_delivery() is None)
             if after == "online":
@@ -1937,8 +1943,8 @@ async def test_replacement_during_evening_outage_retains_only_its_automatic_paus
             assert len(starts(rig)) == 1
 
 
-# Repeated definite refusals at verified zero should leave the journal quiet between retries.
-# Losing independent proof must immediately put protective work back on the normal path.
+# Intent: Count actual cutoff retries at independently verified zero.
+# Why: A repeated refusal must not cause continuous writes or suppress a newly necessary Stop.
 @pytest.mark.parametrize("change", ["elapsed", "offer"])
 async def test_cutoff_rejected_at_verified_zero_limits_writes(tmp_path, tls, unused_tcp_port, monkeypatch, change):
     from ics_proxy_core.engine import local_schedule_cutoff
@@ -1950,6 +1956,7 @@ async def test_cutoff_rejected_at_verified_zero_limits_writes(tmp_path, tls, unu
             expected = {"transactionId": local}
             answer = bench.firmware.answer
 
+            # Keep the session open until the simulated owner allows Stop.
             def reject(action, request):
                 if action == "RemoteStopTransaction":
                     return {"status": "Rejected"}

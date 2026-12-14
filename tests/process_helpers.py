@@ -321,6 +321,7 @@ class ServiceProcess:
     # Require the service to report that exact consequence on this generation.
     uncertain_shutdown = None
 
+    # Bind the expected uncertainty to one live generation.
     def expect_uncertain_shutdown(self):
         assert self.process.returncode is None
         self.uncertain_shutdown = self.process

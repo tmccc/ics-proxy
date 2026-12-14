@@ -8,11 +8,14 @@ from ics_proxy_core.engine.rpc import Peer, PriorityGate
 from tests.runtime_rig import until
 
 
+# Intent: Cancel the priority head before and after the gate wakes it.
+# Why: The remaining Stop must still take priority over cloud traffic.
 @pytest.mark.parametrize("cancel_first", [True, False])
 async def test_cancelled_priority_head_wakes_next_stop_before_cloud(cancel_first):
     gate = PriorityGate()
     order = []
 
+    # Record acquisition order rather than task creation order.
     async def enter(name, priority):
         async with gate.enter(priority):
             order.append(name)
@@ -39,11 +42,14 @@ async def test_cancelled_priority_head_wakes_next_stop_before_cloud(cancel_first
     assert not gate._waiting and not gate.busy and not gate.restrictive_waiting.is_set()
 
 
+# Intent: Cancel during cleanup of an otherwise successful validation.
+# Why: The cancelled Start must never reach the sender.
 async def test_cancel_during_successful_validation_cleanup_prevents_start(monkeypatch):
     peer = Peer("charger", 2)
     entered, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     sent = []
 
+    # Hold cleanup until the test cancels the caller.
     async def restrictive_wait():
         entered.set()
         try:
@@ -52,9 +58,11 @@ async def test_cancel_during_successful_validation_cleanup_prevents_start(monkey
             cleaning.set()
             await release.wait()
 
+    # Complete validation while cleanup is still pending.
     async def validate(action, payload):
         await entered.wait()
 
+    # Record any unwanted dispatch beyond validation.
     async def send(raw):
         sent.append(raw)
 

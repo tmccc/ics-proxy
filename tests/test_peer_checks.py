@@ -11,6 +11,8 @@ from tests.process_helpers import ServiceProcess
 from tests.prototype_firmware import Firmware
 
 
+# Intent: Refuse a Stop targeting a different or malformed transaction.
+# Why: A fake charger that always stops hides wrong-session control.
 def test_stop_requires_the_actual_charger_transaction():
     device = Firmware()
     device.active, device.requested_current = 17, 16
@@ -21,6 +23,8 @@ def test_stop_requires_the_actual_charger_transaction():
     assert device.current == 0 and device.active == 17
 
 
+# Intent: Reject unsupported units and scope combinations.
+# Why: Silently installing an invalid profile could simulate a false zero.
 def test_profile_scope_and_units_cannot_be_silently_reinterpreted():
     device = Firmware()
     tx = set_charging_profile(1, "TxProfile", 6, 4, transaction_id=18)
@@ -42,6 +46,8 @@ def test_profile_scope_and_units_cannot_be_silently_reinterpreted():
     assert not device.profiles
 
 
+# Intent: Compare cloud reports to the backend's own allocations and prior replies.
+# Why: Local and cloud transaction numbers belong to different lifecycles.
 @pytest.mark.parametrize("action", ["MeterValues", "StopTransaction"])
 def test_backend_distinguishes_allocated_closed_and_replayed_ids(action):
     cloud = CloudTransactions()
@@ -63,7 +69,10 @@ def test_backend_distinguishes_allocated_closed_and_replayed_ids(action):
     assert cloud.open == {new}
 
 
+# Intent: Propagate reader failure after cleanup.
+# Why: A background exception can otherwise hide a missing assertion.
 async def test_reader_failure_survives_teardown():
+    # Make the reader fail before its owner starts teardown.
     async def broken():
         raise KeyError("unmatched reply")
 
@@ -73,24 +82,30 @@ async def test_reader_failure_survives_teardown():
         await finish_reader(reader)
 
 
+# Intent: Fail teardown after an unexpected exit or a forced kill.
+# Why: Test completion must include the service shutdown outcome.
 @pytest.mark.parametrize("hung", [False, True])
 async def test_process_fixture_rejects_failed_or_forced_shutdown(hung):
     class Process:
         returncode = None
         pid = 1
 
+        # Model a failed exit or a process ignoring termination.
         def terminate(self):
             if not hung:
                 self.returncode = 3
 
+        # Record the exit of a forcibly stopped child.
         def kill(self):
             self.returncode = -9
 
+        # Force the timeout branch without a real delay.
         async def wait(self):
             if self.returncode is None:
                 raise TimeoutError
             return self.returncode
 
+    # Record cleanup even when the exit classification fails.
     async def disconnect():
         state.disconnected = True
 

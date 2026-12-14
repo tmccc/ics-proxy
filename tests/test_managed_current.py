@@ -549,7 +549,8 @@ async def test_offline_local_start_and_stop_then_real_cloud_backfill(
         assert lifecycle == ["StartTransaction", "StopTransaction"] and len(starts(test.rig)) == 1
 
 
-# An accepted owner Pause must keep its exact revision until fresh proof completes the receipt.
+# Intent: Wait for the exact Pause before changing the idle current.
+# Why: Advancing the revision would strand an accepted owner receipt.
 async def test_idle_current_waits_for_pause_receipt(tmp_path, tls, unused_tcp_port, monkeypatch):
     async with adjustable(tmp_path, tls, unused_tcp_port, monkeypatch) as test:
         c = test.controller

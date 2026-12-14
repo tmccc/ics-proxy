@@ -85,8 +85,7 @@ async def test_rollback_rejects_changed_inventory(tmp_path: Path, change: str) -
     if change == "original-changed":
         rig.firmware.plans[9]["limitCurrent"] = 16
     elif change == "unknown-profile":
-        rig.firmware.answer(
-            "SetChargingProfile",
+        rig.firmware.retain_profile(
             commands.set_charging_profile(1, commands.PURPOSE_TX, 6, 888, stack_level=3, transaction_id=1001),
         )
     else:

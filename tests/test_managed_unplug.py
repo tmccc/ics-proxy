@@ -786,7 +786,8 @@ async def test_unplugged_option_requires_native_bounded_mode_and_disabled_local_
         assert not rig.prepared.config.journal.exists()
 
 
-# A stale read must never transfer the unplug hold's Stop authority to a different decision.
+# Intent: Interrupt the final unplug check with each competing owner transition.
+# Why: A stale observation must never authorize a physical Stop.
 @pytest.mark.parametrize("change", ["none", "pause", "closed", "fault", "shutdown", "boot", "hold"])
 async def test_unplug_stop_rechecks_authority_after_native_read(tmp_path, tls, unused_tcp_port, monkeypatch, change):
     async with ready(tmp_path, tls, unused_tcp_port, monkeypatch, native_peer=UnpluggedSessionPeer) as test:
@@ -796,6 +797,7 @@ async def test_unplug_stop_rechecks_authority_after_native_read(tmp_path, tls, u
         read = c.native.read
         observed = False
 
+        # Change authority between the native observation and the queued Stop.
         async def interrupt(**kwargs):
             nonlocal observed
             native = await read(**kwargs)

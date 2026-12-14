@@ -79,7 +79,7 @@ class TrialRig(Rig):
             1, original_purpose, 32, 42, stack_level=1, transaction_id=77 if original_purpose == "TxProfile" else None
         )
         if original_profile:
-            self.firmware.answer("SetChargingProfile", original)
+            self.firmware.retain_profile(original)
         self.firmware.plans[9] = {"planId": 9, "limitCurrent": 32}
         self.connectors = {42: 1}
         self.cp, self.connection = "A", "Unplug"
@@ -96,7 +96,7 @@ class TrialRig(Rig):
     # Load a profile and its historical receipt as an older journal, without bypassing the new write gate at runtime.
     def seed_legacy_profile(self, payload: dict[str, Any]) -> None:
         canonical = profile_projection(payload)
-        self.firmware.answer("SetChargingProfile", payload)
+        self.firmware.retain_profile(payload)
         self.connectors[canonical["id"]] = payload["connectorId"]
         self.store.db.execute(
             "INSERT INTO trial_resources VALUES(?,?,?,'confirmed',NULL)",

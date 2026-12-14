@@ -90,6 +90,7 @@ async def connected_bench(
     peer.configuration = copy.deepcopy(original)
     failures: list[Exception] = []
 
+    # Collect handler exceptions that a WebSocket server otherwise logs and discards.
     async def observe(handler, *args):
         try:
             await handler(*args)

@@ -13,6 +13,7 @@ from ics_proxy_core.frames import build_call_error
 class CloudTransactions:
     """Allocate and close transactions solely from frames seen at this single-connector backend."""
 
+    # Keep allocations and Stop history independent of the proxy journal.
     def __init__(self) -> None:
         self.next_vendor = 9000
         self.unexpected: list[AssertionError] = []
@@ -20,6 +21,7 @@ class CloudTransactions:
         self.open: set[int] = set()
         self.stops: dict[str, dict[str, Any]] = {}
 
+    # Return the same allocation only for an exact Start replay.
     def allocate(self, token: str, body: dict[str, Any]) -> int:
         if token in self.starts:
             original, allocated = self.starts[token]
@@ -39,10 +41,12 @@ class CloudTransactions:
             return build_call_error(token, "PropertyConstraintViolation", "unknown or changed transaction")
         return None
 
+    # Surface any recorded protocol failures after the connection has retired.
     def assert_reports(self) -> None:
         if self.unexpected:
             raise ExceptionGroup("unexpected cloud reports", self.unexpected)
 
+    # Require an independently allocated session or a previously accepted exact replay.
     def check_report(self, token: str, action: str, body: dict[str, Any]) -> None:
         if action == "MeterValues" and "transactionId" not in body:
             return
