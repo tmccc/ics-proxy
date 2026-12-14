@@ -112,7 +112,8 @@ async def test_delayed_report_retries_after_zero_join_timeout(tmp_path, tls, unu
             assert not g.controls.ready and not b.stops() and b.device.effective_limit() == 0
             assert all(
                 frame[2] == "GetCompositeSchedule"
-                or frame[2] == "SetChargingProfile" and profile_projection(frame[3])["limit"] == 0
+                or frame[2] == "SetChargingProfile"
+                and profile_projection(frame[3])["limit"] == 0
                 for frame in peer.device_calls[before:]
             )
             peer.hold_zero = False

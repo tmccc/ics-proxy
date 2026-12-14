@@ -539,8 +539,10 @@ async def test_process_recovers_checkpointed_late_stop_rejection(
         # Withhold the genuine Stop rejection until the independent closing report is committed.
         async def hold_stop_reply(raw):
             frame = json.loads(raw)
-            if frame[0] == 3 and frame[2] == {"status": "Rejected"} and any(
-                call[1] == frame[1] and call[2] == "RemoteStopTransaction" for call in bench.device_calls
+            if (
+                frame[0] == 3
+                and frame[2] == {"status": "Rejected"}
+                and any(call[1] == frame[1] and call[2] == "RemoteStopTransaction" for call in bench.device_calls)
             ):
                 held.set_result((frame[1], raw))
                 return
@@ -565,7 +567,10 @@ async def test_process_recovers_checkpointed_late_stop_rejection(
             durable = child.durable()
             saved = durable["metadata"][checkpoint]
             assert (saved["request"], saved["wire"], saved["local"], saved["reply"]) == (
-                identifier, wire, local, "Rejected"
+                identifier,
+                wire,
+                local,
+                "Rejected",
             )
             assert next(row for row in durable["requests"] if row["id"] == identifier)["state"] == "running"
             assert durable["transactions"] == [closed] and json.loads(closed["stop"]) == stop
@@ -582,7 +587,10 @@ async def test_process_recovers_checkpointed_late_stop_rejection(
         await child.status(lambda status: status.get("healthy") and status.get("charging_session_open") is False)
         failed = (await child.request("receipt", request_id=identifier))["result"]
         assert (failed["id"], failed["action"], failed["revision"], failed["target"]) == (
-            identifier, "stop_session", revision, target
+            identifier,
+            "stop_session",
+            revision,
+            target,
         )
         assert failed["state"] == "failed" and failed["result"]["classification"] == "stop_rejected"
         assert failed["result"]["accepted_at"] == response["result"]["result"]["accepted_at"]
