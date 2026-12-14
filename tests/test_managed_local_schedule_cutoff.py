@@ -1935,3 +1935,44 @@ async def test_replacement_during_evening_outage_retains_only_its_automatic_paus
                     await c.tick()
                 assert c.requests.intent().mode == "paused" and rig.bench.firmware.effective_limit() == 0
             assert len(starts(rig)) == 1
+
+
+# Repeated definite refusals at verified zero should leave the journal quiet between retries.
+# Losing independent proof must immediately put protective work back on the normal path.
+@pytest.mark.parametrize("change", ["elapsed", "offer"])
+async def test_cutoff_rejected_at_verified_zero_limits_writes(tmp_path, tls, unused_tcp_port, monkeypatch, change):
+    from ics_proxy_core.engine import local_schedule_cutoff
+
+    async with overnight(tmp_path, tls, unused_tcp_port, monkeypatch) as (rig, clock):
+        async with connection(rig, "cutoff-retry") as test:
+            c, j, bench = test.controller, test.session.journal, rig.bench
+            local, meter = await begin(test, clock)
+            expected = {"transactionId": local}
+            answer = bench.firmware.answer
+
+            def reject(action, request):
+                if action == "RemoteStopTransaction":
+                    return {"status": "Rejected"}
+                return answer(action, request)
+
+            monkeypatch.setattr(bench.firmware, "answer", reject)
+            monkeypatch.setattr(local_schedule_cutoff, "monotonic", lambda: clock.elapsed, raising=False)
+            clock.now = MIDNIGHT + 6 * 3600
+            await c.tick()
+            await c.tick()
+            assert stops(bench) == [expected] * 2 and c.native.stop_zero_verified(local)
+            writes = list(bench.received_limits)
+            for _ in range(10):
+                clock.now += 1
+                await c.tick()
+                assert bench.firmware.effective_limit() == 0 and j.active() == local
+            assert stops(bench) == [expected] * 2 and bench.received_limits == writes
+            if change == "elapsed":
+                clock.now += 20
+            else:
+                monkeypatch.setattr(rig.peer, "native", report_offer(rig.peer, lambda: 6))
+            monkeypatch.setattr(bench.firmware, "answer", answer)
+            await c.tick()
+            assert stops(bench) == [expected] * 3 and j.outcomes.accepted_stop(local)
+            assert j.active() == local and len(starts(rig)) == 1
+            await close(test, clock, local, meter)

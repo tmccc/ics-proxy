@@ -193,6 +193,10 @@ class StopReplyUnconfirmedError(UnavailableError):
     """The station confirmed zero but the transaction Stop reply did not establish acceptance."""
 
 
+class StopReplyRejectedError(StopReplyUnconfirmedError):
+    """The exact Stop was explicitly refused after a successful zero restriction."""
+
+
 class ControlDecisions:
     """Make charging decisions while the existing executors own device and cloud work.
 

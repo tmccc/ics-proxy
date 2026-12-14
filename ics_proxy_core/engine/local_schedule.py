@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 from .command_outcomes import transaction_reply_status
 from .command_processor import CommandPriority
 from .connection_scope import ControlScope, control_scope_matches, current_control_scope
-from .local_schedule_cutoff import cutoff
+from .local_schedule_cutoff import CutoffRetry, cutoff
 from .local_schedule_window import ScheduleCutoff, schedule_window
 from .managed_intent import LOCAL_SCHEDULE_OCCURRENCE as OCCURRENCE
 from .managed_intent import ControlIntent, automatic_pause_cause
@@ -63,6 +63,7 @@ class LocalSchedule:
         self.journal = controller.session.journal
         self.process_deadline: tuple[str, float] | None = None
         self.clock_epoch = host_clock_epoch() if timezone is not None else None
+        self.cutoff_retry: CutoffRetry | None = None
         self.expired_request: str | None = None
         self.closed_request: str | None = None
         self.preparing_charger_cutoff: tuple[str, str, ControlScope] | None = None

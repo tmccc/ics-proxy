@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import dataclass
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from .command_processor import CommandPriority
@@ -20,6 +22,16 @@ if TYPE_CHECKING:
     from .managed import ManagedController
     from .managed_intent import ControlIntent
     from .store import Journal
+
+
+@dataclass(frozen=True)
+class CutoffRetry:
+    """Volatile pacing belongs only to this occurrence, Boot and last restrictive claim."""
+
+    owner: tuple[object, ...]
+    ticket: str
+    delay: int
+    due: float
 
 
 def scheduled_cutoff_target(journal: Journal) -> int | None:
@@ -81,7 +93,7 @@ def _claim_cutoff(
 
 async def cutoff(c: ManagedController, local: int) -> None:
     """Hold zero and request Stop for a due occurrence, leaving real closure to normal supervision."""
-    from .control_decisions import StopProof
+    from .control_decisions import StopProof, StopReplyRejectedError
 
     g, j = c.session.gateway, c.session.journal
     controls, native = g.controls, c.native
@@ -145,13 +157,39 @@ async def cutoff(c: ManagedController, local: int) -> None:
             local, station_flowing=station_flowing, zero_verified=native.stop_zero_verified(local)
         ):
             return
-        await controls.stop(
-            expected_local=local,
-            guard=guard,
-            on_claim=bind,
-            prove_stop=prove_stop,
-            owner=("schedule", occurrence["request"], scope.intent, local, scope.connection),
-            stop_zero=native,
-        )
+        owner = ("schedule", occurrence["request"], scope.intent, local, scope.connection)
+        schedule = c.local_schedule
+        prior = schedule.cutoff_retry
+        if prior is not None and (prior.owner != owner or prior.ticket != scope.previous_ticket):
+            prior = schedule.cutoff_retry = None
+        if prior is not None and prior.delay and monotonic() < prior.due and not station_flowing():
+            # Never coast on an earlier zero reading. Missing or contradictory proof means retry now.
+            previous_read = native.last_resolved_read
+            await native.refresh_stop_zero(local)
+            guard()
+            if (
+                native.last_resolved_read > previous_read
+                and controls.ready
+                and controls.desired() == 0
+                and native.stop_zero_verified(local)
+            ):
+                return
+            prior = None
+        schedule.cutoff_retry = None
+        try:
+            await controls.stop(
+                expected_local=local,
+                guard=guard,
+                on_claim=bind,
+                prove_stop=prove_stop,
+                owner=owner,
+                stop_zero=native,
+            )
+        except StopReplyRejectedError:
+            guard()
+            if scope.ticket is not None and native.stop_zero_verified(local):
+                # Give a transient refusal one immediate retry, then space further verified-zero refusals.
+                delay = 0 if prior is None else min(300, max(30, prior.delay * 2))
+                schedule.cutoff_retry = CutoffRetry(owner, scope.ticket, delay, monotonic() + delay)
     except DeniedError, SecurityError, RecoveryRequiredError, UnavailableError, TimeoutError, sqlite3.Error:
         return  # The same occurrence can retry without interpreting a failed reply as closure.

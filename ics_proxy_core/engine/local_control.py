@@ -21,7 +21,13 @@ from .command_outcomes import transaction_reply_status
 from .command_processor import CommandPriority, CommandProcessor
 from .composite import CompositeCoverageError, ExcessiveCompositeError, FutureScheduleError, verify_composite
 from .connection_scope import CloudAttemptScope
-from .control_decisions import ControlDecisions, ProveStop, StopReplyUnconfirmedError, StopZeroEvidence
+from .control_decisions import (
+    ControlDecisions,
+    ProveStop,
+    StopReplyRejectedError,
+    StopReplyUnconfirmedError,
+    StopZeroEvidence,
+)
 from .incident_observation import IncidentObservation, ObservationKind, ObservedReply
 from .managed_intent import decode_intent, read_pause_claim
 from .policy import DeniedError, Policy, number
@@ -802,6 +808,8 @@ class LocalControl:
                     if wire is None or wire.reply != "Accepted":
                         if cap_error is not None:
                             raise cap_error
+                        if wire is not None and wire.reply == "Rejected":
+                            raise StopReplyRejectedError("transaction stop was rejected")
                         raise StopReplyUnconfirmedError("transaction stop was not confirmed")
                     # The StopTransaction report may already have closed this session.
                     stop_guard = None
