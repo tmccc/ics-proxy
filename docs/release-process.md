@@ -109,6 +109,17 @@ A `backup_verified` result covers the backup's saved Pause, shutdown and settled
 exact-build rehearsal and current charger state separately. The historical checker remains the authority
 for the specific older in-place rollback pairs it recognizes.
 
+A 32 A installation can retain its original current preparation receipt after moving the daily plan
+from 00:00–06:00 to 23:30–05:30. The backup check recognises one completed `verified_cloud_plan`
+recommissioning. It checks the earlier verified Pause, the archived and active specifications, the
+saved plan and command fingerprint, and the unchanged current limit and history policy. It then
+checks the backup's own Pause and reports that revision. An unsent attempt cannot prove the change.
+
+The journal stores fingerprints for the full native schedules and the individual plan bodies.
+Keep the original commissioning files privately if you need to compare the native defaults as well.
+If the checker reports `unresolved_current_preparation`, preserve the journal and investigate the
+missing or conflicting evidence before relying on the backup.
+
 Builds from before stable recovery reasons can reject a newer failure record for an unsettled current change.
 Reconcile that change with the build that recorded it before considering a downgrade. The installation
 rehearsal covers a settled journal and does not establish downgrade compatibility for every failure state.

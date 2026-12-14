@@ -44,6 +44,7 @@ from ics_proxy_core.engine.trial_session import validate_state_path  # noqa: E40
 from tools.managed_incident import identifier as receipt_id  # noqa: E402
 from tools.managed_incident import read_journal, same_snapshot_version  # noqa: E402
 from tools.rollback_recovery_state import RECOVERY_METADATA, recovery_history_settled  # noqa: E402
+from tools.rollback_schedule import backup_preparation_matches  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -360,10 +361,12 @@ def require_installation(db: sqlite3.Connection, meta: dict[str, Any]) -> None:
 
 
 # Match the selected ceiling the older build will read after the rollback.
-def require_current_preparation(meta: dict[str, Any]) -> int:
+def require_current_preparation(meta: dict[str, Any], *, backup: sqlite3.Connection | None = None) -> int:
     preparation = meta.get("managed_current_prepare_intent", {})
     capability = meta.get("managed_current_capability")
     require(isinstance(preparation, dict), "unresolved_current_preparation")
+    if backup is not None:
+        require(backup_preparation_matches(backup, meta), "unresolved_current_preparation")
     if capability is None:
         require(not preparation, "unresolved_current_preparation")
         return 6
@@ -378,7 +381,11 @@ def require_current_preparation(meta: dict[str, Any]) -> int:
     }
     require(
         preparation.get("stage") == "complete"
-        and preparation.get("capability") == capability == expected
+        and (
+            preparation.get("capability") == capability == expected
+            if backup is None
+            else fingerprint(capability) == fingerprint(expected)
+        )
         and isinstance(handover, dict)
         and handover.get("stage") == "admitted"
         and fingerprint(handover.get("spec")) == spec_digest,
@@ -681,7 +688,7 @@ def check_rollback_backup(config: TrialConfig, backup: Path) -> BackupCheck:
             }
             require_installation(db, meta)
             require_allocation(db, config, meta)
-            revision = require_backup_pause(db, meta, require_current_preparation(meta))
+            revision = require_backup_pause(db, meta, require_current_preparation(meta, backup=db))
             require_backup_lifecycles(db, meta)
             require_settled_requests(db, meta, migrated=True, revision=revision)
             require(

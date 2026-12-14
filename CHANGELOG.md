@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Verify standalone backups after a documented change from 00:00–06:00 to 23:30–05:30 while preserving
+  the original 32 A preparation receipt and checking both Pause revisions.
+
 ## 0.3.0-rc13
 
 - Support a commissioned daily 23:30–05:30 plan during an iCS outage. Keep one occurrence across midnight
