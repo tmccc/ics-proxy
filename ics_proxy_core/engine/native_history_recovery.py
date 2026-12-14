@@ -296,7 +296,10 @@ def matches_history_fault(fault: dict[str, Any], failure: dict[str, Any], *, att
         and 0 < len(detail) <= 1024
         and type(fault.get("at_epoch")) in (int, float)
         and type(failure.get("at_epoch")) in (int, float)
-        and 0 <= fault["at_epoch"] - failure["at_epoch"] <= 2
+        and math.isfinite(fault["at_epoch"])
+        and math.isfinite(failure["at_epoch"])
+        and failure["at_epoch"] <= fault["at_epoch"]
+        and ("native_failure_digest" in fault or fault["at_epoch"] - failure["at_epoch"] <= 2)
     )
 
 

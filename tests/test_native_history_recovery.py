@@ -83,6 +83,10 @@ def test_history_fault_matches_the_bound_omission_code_after_rewording(source):
     bound = {**fault, "native_failure_digest": fingerprint(failure)}
     assert matches_history_fault(fault, legacy)
     assert matches_history_fault(bound, failure)
+    assert matches_history_fault({**bound, "at_epoch": 3.51}, failure)
+    assert not matches_history_fault({**fault, "at_epoch": 3.51}, legacy)
+    assert not matches_history_fault({**bound, "at_epoch": 0.5}, failure)
+    assert not matches_history_fault({**bound, "at_epoch": float("inf")}, failure)
     assert not matches_history_fault(bound, failure, attempts=True)
     assert not matches_history_fault(bound, {**failure, "detail": "A different recorded diagnostic."})
     unknown = {**legacy, "source": "other_native_history_failure"}
