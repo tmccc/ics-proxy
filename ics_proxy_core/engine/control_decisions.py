@@ -1640,7 +1640,7 @@ class ControlDecisions:
                 )
                 if not ownership.supersedes(saved.get("revision")):
                     occurrence = (
-                        controller.local_schedule.due_owner_occurrence(saved["id"]) if intent.mode == "app" else None
+                        controller.local_schedule.interrupted_cutoff(saved, intent) if intent.mode == "app" else None
                     )
                     if occurrence is not None:
                         record_cutoff_pause(controller, occurrence, intent)

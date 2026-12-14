@@ -686,9 +686,11 @@ class LocalSchedule:
             if j.db.in_transaction:
                 raise
 
-    # Claim only the interrupted Start's exact still-open occurrence when its cutoff already applies.
-    def due_owner_occurrence(self, identifier: str) -> dict[str, Any] | None:
+    # Startup retires the old timer even before its deadline. Only its own acknowledged
+    # session may retain automatic recovery after the restrictive Stop and verified closure.
+    def interrupted_cutoff(self, saved: dict[str, Any], intent: ControlIntent) -> dict[str, Any] | None:
         j = self.journal
+        identifier = saved["id"]
         occurrence: dict[str, Any] = j.get(OCCURRENCE, {})
         local = occurrence.get("local")
         if (
@@ -697,9 +699,30 @@ class LocalSchedule:
             and local == j.active()
             and j.is_owner_session(local)
             and "stop_revision" not in occurrence
-            and self._due(occurrence)
         ):
-            return occurrence
+            if self._due(occurrence):
+                return occurrence
+            proof = occurrence.get("charger_cutoff_armed")
+            receipt = j.starts.receipt()
+            if (
+                occurrence.get("charger_cutoff_required") is True
+                and isinstance(proof, dict)
+                and isinstance(proof.get("wire"), str)
+                and proof["wire"]
+                and type(proof.get("stop_at")) is int
+                and occurrence["window"]["starts_at"] < proof["stop_at"] < occurrence["window"]["ends_at"]
+                and proof.get("request") == receipt.get("request_id") == identifier
+                and proof.get("local") == receipt.get("local") == saved.get("local_transaction") == local
+                and receipt.get("stage") == "accepted"
+                and receipt.get("held_at_zero") is True
+                and receipt.get("owner_authorized") is True
+                and saved.get("revision") == intent.revision
+                and saved.get("kind") == "normal"
+                and saved.get("source") == "local"
+                and occurrence["window"]["schedule_digest"] == self.controller.native.spec.saved_schedule_digest
+                and not self._current_charger_cutoff(occurrence)
+            ):
+                return occurrence
         return None
 
     # Only the latest owner Stop can meet the exact occurrence without an intervening session.

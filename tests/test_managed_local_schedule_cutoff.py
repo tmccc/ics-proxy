@@ -1884,3 +1884,54 @@ async def test_cutoff_cannot_stop_replacement_while_reading_native(tmp_path, tls
             await c._stop_requested()
             assert scheduled_cutoff_target(j) == local and j.active() == replacement
             assert not stops(bench)
+
+
+# Retiring an old timer requires Stop. After genuine closure the original automatic Pause can recover.
+@pytest.mark.parametrize("after", ["online", "next-evening", "newer-pause", "wrong-proof"])
+async def test_replacement_during_evening_outage_retains_only_its_automatic_pause(
+    tmp_path, tls, unused_tcp_port, monkeypatch, after
+):
+    monkeypatch.setitem(ORIGINAL_PLAN, "startTime", 1410)
+    start = MIDNIGHT - 1800
+    async with overnight(tmp_path, tls, unused_tcp_port, monkeypatch, charger_cutoff=True) as (rig, clock):
+        clock.step_wall(start - 1)
+        async with connection(rig, "evening-before-loss") as test:
+            local, meter = await begin(test, clock, charger_cutoff=True, start=start)
+            j = test.session.journal
+            occurrence = j.get(LOCAL_SCHEDULE_OCCURRENCE)
+            assert occurrence["charger_cutoff_armed"]["local"] == local
+            clock.now = MIDNIGHT + 600
+            if after == "newer-pause":
+                test.controller.command(uuid.uuid4().hex, "pause", test.controller.requests.intent().revision)
+                await test.controller.pause_task
+            if after == "wrong-proof":
+                occurrence["charger_cutoff_armed"]["local"] += 1
+                j.put(LOCAL_SCHEDULE_OCCURRENCE, occurrence)
+        async with connection(rig, "evening-replacement") as replacement:
+            c, j = replacement.controller, replacement.session.journal
+            await status(replacement, lambda view: bool(stops(rig.bench)) and rig.bench.firmware.effective_limit() == 0)
+            assert all(stop == {"transactionId": local} for stop in stops(rig.bench))
+            assert j.active() == local
+            await close(replacement, clock, local, meter)
+            rig.bench.cp, rig.bench.connection = "B", "Plug"
+            rig.peer.plan_session = None
+            await status(replacement, lambda view: view.get("local_hold_verified") is True)
+            assert len(starts(rig)) == 1
+            assert c.requests.offline_pause_current(c.requests.intent()) == (after in ("online", "next-evening"))
+            if after == "next-evening":
+                clock.now = start + 86400
+                await status(replacement, lambda view: len(starts(rig)) == 2)
+                assert j.get(LOCAL_SCHEDULE_OCCURRENCE)["request"] != occurrence["request"]
+                assert rig.bench.firmware.effective_limit() == 0
+                return
+            clock.now = MIDNIGHT + 9 * 3600
+            rig.bench.vendor_available = True
+            await until(lambda: replacement.session.runtime.vendor_registered and j.next_delivery() is None)
+            if after == "online":
+                await status(replacement, lambda view: view.get("owner_control_enabled") is True)
+                assert c.requests.intent().mode == "app" and rig.bench.firmware.effective_limit() == 6
+            else:
+                for _ in range(4):
+                    await c.tick()
+                assert c.requests.intent().mode == "paused" and rig.bench.firmware.effective_limit() == 0
+            assert len(starts(rig)) == 1
