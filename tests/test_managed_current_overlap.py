@@ -1047,3 +1047,30 @@ async def test_pause_at_positive_send_gate(tmp_path, tls, unused_tcp_port, monke
         await b.close_transaction(local)
         assert (await healthy(b.c))["local_hold_verified"]
         assert b.c.requests.receipt(pause)["state"] == "completed" and not starts(b.rig)
+
+
+# Intent: exercise a native refusal during the worker's protective hold for an independent session.
+# Why: the exact previous selection and outstanding recovery must survive until the owner can verify zero.
+async def test_overlap_protective_refusal_keeps_recovery_owned(tmp_path, tls, unused_tcp_port, monkeypatch):
+    from ics_proxy_core.engine.security import SecurityError
+
+    async with timer_bench(tmp_path, tls, unused_tcp_port) as b:
+        denied = False
+
+        # Interrupt only the immediate protection attempt, leaving ordinary native rechecks in charge.
+        async def unavailable():
+            nonlocal denied
+            denied = True
+            raise SecurityError("protective verification refused")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(b.c.current, "protect_overlap", unavailable)
+            async with interrupted_increase(b, True) as (request, release):
+                local = await b.start_plan(9, demand=False)
+                await b.c.native.read()
+                release.set()
+        assert denied and b.c.current.selected() == 6
+        assert b.c.requests.receipt(request)["state"] == "failed"
+        assert b.session.journal.current_change.read().recovering and not b.stops()
+        await b.c.current.protect_overlap()
+        assert b.device.effective_limit() == 0 and b.session.journal.active() == local

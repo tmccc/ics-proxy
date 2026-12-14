@@ -846,3 +846,27 @@ async def test_new_pause_after_owned_completion_retires_restore_consumer(tmp_pat
             release.set()
             b.rig.bench.before_reply = previous
             await asyncio.gather(consumer, return_exceptions=True)
+
+
+# Intent: keep an unexpected exception visible after a claimed Return without abandoning the running receipt.
+# Why: recovery must distinguish a definitely unsent command from a possible effect and never replay either.
+@pytest.mark.parametrize("possible", [False, True])
+async def test_unexpected_release_exception_settles_claim(tmp_path, tls, unused_tcp_port, monkeypatch, possible):
+    async with owner_rig(tmp_path, tls, unused_tcp_port, monkeypatch) as b:
+        before = await pause_prefix(b)
+        identifier = accepted_return(b, before)
+        c = b.controller
+
+        # Inject failure at the owned release boundary with the selected conservative send evidence.
+        async def broken(attempt, offline_pause):
+            assert c.requests.receipt(identifier)["state"] == "running"
+            attempt.positive_may_have_dispatched = possible
+            raise ValueError("injected release failure")
+
+        monkeypatch.setattr(c.recovery, "_run_release", broken)
+        with pytest.raises(ValueError, match="injected release failure"):
+            await c.recovery.restore(before["intent"], return_request=identifier, claim_return=True)
+        receipt = c.requests.receipt(identifier)
+        assert receipt["state"] == ("uncertain" if possible else "failed")
+        assert c.requests.intent() == before["intent"] and b.rig.bench.firmware.effective_limit() == 0
+        assert not positive_calls(b, before["wire"])

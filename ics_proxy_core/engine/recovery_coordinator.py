@@ -23,9 +23,6 @@ from .recovery_policy import (
     next_recovery_work,
 )
 from .release_attempt import ReleaseAttempt
-from .rpc import UnavailableError
-from .security import SecurityError
-from .store import RecoveryRequiredError
 
 if TYPE_CHECKING:
     from .managed import ManagedController
@@ -206,7 +203,9 @@ class RecoveryCoordinator:
                 progress = await self._run_release(attempt, offline_pause)
             else:
                 progress = prepared
-        except DeniedError, SecurityError, RecoveryRequiredError, UnavailableError, TimeoutError, sqlite3.Error:
+        except Exception:
+            # Receipt ownership outlives any ordinary failure of the owned attempt. Preserve the
+            # original exception for supervision after recording whether dispatch was possible.
             if return_request is not None:
                 self._settle_return(
                     ReturnSettlement.failed(

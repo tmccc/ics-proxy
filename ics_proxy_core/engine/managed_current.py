@@ -194,7 +194,7 @@ class ManagedCurrentLimits:
                 if outcome is CurrentFailure.PROTECT_OPEN_SESSION:
                     try:
                         await self.protect_overlap()
-                    except DeniedError, UnavailableError, RecoveryRequiredError, TimeoutError:
+                    except DeniedError, SecurityError, UnavailableError, RecoveryRequiredError, TimeoutError:
                         pass  # Durable operation recovery retries zero; a lost acknowledgement never grants Stop.
                 else:
                     try:
