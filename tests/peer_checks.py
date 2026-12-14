@@ -19,6 +19,7 @@ class CloudTransactions:
         self.unexpected: list[AssertionError] = []
         self.starts: dict[str, tuple[dict[str, Any], int]] = {}
         self.open: set[int] = set()
+        self.expected_late_meters: list[dict[str, Any]] = []
         self.stops: dict[str, dict[str, Any]] = {}
 
     # Return the same allocation only for an exact Start replay.
@@ -56,7 +57,11 @@ class CloudTransactions:
             assert self.stops[token] == body, "Stop retry changed its payload"
             return
         target = body.get("transactionId")
-        assert type(target) is int and target in self.open, (action, target, self.open)
+        assert type(target) is int, (action, target)
+        if action == "MeterValues" and body in self.expected_late_meters:
+            assert any(stop["transactionId"] == target for stop in self.stops.values())
+            return
+        assert target in self.open, (action, target, self.open)
         if action == "StopTransaction":
             self.stops[token] = body
             self.open.remove(target)

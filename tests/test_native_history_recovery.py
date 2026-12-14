@@ -1248,6 +1248,7 @@ async def test_cold_history_acknowledgement_keeps_queued_exact_stop(
             stop = {"transactionId": local, "timestamp": START["timestamp"], "meterStop": 1100}
             assert (await rig.bench.call(charger, "actual-queued-stop", "StopTransaction", stop))[0] == 3
             if queued_sample == "after-stop":
+                rig.bench.expected_late_meters.append(meter | {"transactionId": vendor_id})
                 assert (await rig.bench.call(charger, "actual-meter", "MeterValues", meter))[0] == 3
             queued = [tuple(row) for row in j.db.execute("SELECT * FROM outbox ORDER BY seq")]
             expected = {
