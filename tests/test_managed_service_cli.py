@@ -945,3 +945,15 @@ async def test_managed_runner_signal_shutdown_retains_zero_and_records_stop(
                     callbacks[signal.SIGTERM]()
                 running.cancel()
                 await asyncio.gather(running, return_exceptions=True)
+
+
+# Intent: surface missing elapsed-clock identity separately from stale observations.
+# Why: waiting another poll cannot restore an unavailable host time namespace.
+@pytest.mark.parametrize("missing", ["host_clock_epoch", "host_boottime"])
+def test_health_explains_missing_host_clock(tmp_path, monkeypatch, elapsed_health, missing):
+    path = tmp_path / "status.json"
+    save_private(path, healthy_status(10000) | elapsed_health)
+    monkeypatch.setattr(managed_proxy, missing, lambda: None)
+    result = managed_proxy.health(path, 10000)
+    assert not result["healthy"] and not result["local_healthy"]
+    assert "elapsed_clock_unavailable" in result["health_blockers"]

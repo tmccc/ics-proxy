@@ -89,9 +89,11 @@ def event(path: Path, value: dict[str, Any], *, maximum: int = 2 * 1024 * 1024) 
 
 
 # Compare private freshness evidence only in the same boot and time namespace.
-def _saved_ages(proof: object) -> tuple[float, float]:
+def _saved_ages(proof: object) -> tuple[float, float] | None:
     current, epoch = host_boottime(), host_clock_epoch()
-    if not isinstance(proof, dict) or current is None or epoch is None or proof.get("clock_epoch") != epoch:
+    if current is None or epoch is None:
+        return None
+    if not isinstance(proof, dict) or proof.get("clock_epoch") != epoch:
         return math.inf, math.inf
     checked = finite_number(proof.get("checked_boottime"))
     native = finite_number(proof.get("native_observed_boottime"))
@@ -103,7 +105,11 @@ def _saved_ages(proof: object) -> tuple[float, float]:
 # Human/monitor checks read private status only: no connection, journal ownership or physical command is created.
 def health(path: Path, now: float | None = None) -> dict[str, Any]:
     status = private_json(path)
-    return health_snapshot(status, now, elapsed_ages=_saved_ages(status.pop("elapsed_freshness", None)))
+    ages = _saved_ages(status.pop("elapsed_freshness", None))
+    result = health_snapshot(status, now, elapsed_ages=ages or (math.inf, math.inf))
+    if ages is None:
+        result["health_blockers"].append("elapsed_clock_unavailable")
+    return result
 
 
 # Check the same management settings offline and at service startup.
