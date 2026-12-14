@@ -1762,16 +1762,25 @@ class ControlDecisions:
             ):
                 raise RecoveryRequiredError("expired Start zero authority was superseded")
 
-        # Take or reuse the current zero claim within the same turn that checks the expired Start's ownership.
-        def claim() -> str:
+        # An existing restriction may be used for zero, but only its own operation may confirm it.
+        def claim() -> tuple[str, bool]:
             guard()
             control = j.get("control", {})
             ticket = control.get("ticket")
             if control.get("inhibit") and isinstance(ticket, str):
-                return ticket
-            return g.controls._claim(True, stopping=True)[1]
+                internal = j.get("managed_internal_pause", {})
+                owned = (
+                    internal.get("ticket") == ticket
+                    and internal.get("source") == "test"
+                    and internal.get("id") == identifier
+                    and internal.get("revision") == expected.revision
+                    and internal.get("epoch") == g._charger_epoch
+                    and internal.get("boot") == g.boot_observation
+                )
+                return ticket, owned
+            return g.controls._claim(True, stopping=True)[1], True
 
-        ticket = c.commands.decide(claim, priority=CommandPriority.RESTRICT)
+        ticket, owned = c.commands.decide(claim, priority=CommandPriority.RESTRICT)
 
         # A newer hold cannot inherit a verification completed for this particular Start.
         def require_ticket() -> None:
@@ -1784,7 +1793,8 @@ class ControlDecisions:
         # Confirm only the station zero. The separate Start receipt and real lifecycle remain outstanding.
         def settle() -> None:
             require_ticket()
-            g.controls._complete(ticket, uncertain=False)
+            if owned:
+                g.controls._complete(ticket, uncertain=False)
 
         c.commands.decide(settle, priority=CommandPriority.RESTRICT)
 

@@ -909,3 +909,25 @@ async def test_return_cannot_obstruct_expired_unbound_start(tmp_path, tls, unuse
         assert local_start_candidate(j, debt_snapshot(j, test.rig.spec, "local-start")) == expected
         assert j.active() is None and j.get("control")["start_pending"]
         assert test.rig.bench.firmware.effective_limit() == 0 and len(starts(test.rig)) == 1
+
+
+# Intent: let an expired Start observe an already claimed restrictive ticket before its owner has sent.
+# Why: a verified ceiling must not settle a different operation's uncertainty.
+async def test_expired_start_does_not_confirm_a_newer_claim(tmp_path, tls, unused_tcp_port, monkeypatch):
+    from tests.charge_rig import ready
+
+    async with ready(tmp_path, tls, unused_tcp_port, monkeypatch, startup=1.3) as test:
+        c, j, controls = test.controller, test.session.journal, test.session.gateway.controls
+        request = uuid.uuid4().hex
+        c.command(request, "start", c.requests.intent().revision)
+        await c.charging.settle()
+        await until(lambda: c.requests.receipt(request)["state"] == "uncertain", timeout=6)
+        if c.pause_task is not None:
+            await c.pause_task
+        assert c.charging.scoped_normal_stop()
+        with j.atomic():
+            _, other = controls._claim(True, stopping=True)
+        assert j.get("control")["uncertain"] and j.get("control")["ticket"] == other
+        await c.charging.hold_expired()
+        assert j.get("control")["uncertain"] and j.get("control")["ticket"] == other
+        assert test.rig.bench.firmware.effective_limit() == 0 and len(starts(test.rig)) == 1
