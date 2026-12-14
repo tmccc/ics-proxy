@@ -1376,3 +1376,6 @@ async def test_process_unknown_issued_start_retains_debt(
         recovered = child.durable()["metadata"]["local_start_receipt"]["stage"]
         assert recovered == ("accepted" if phase == "before-accepted-commit" else "issued")
         assert child.rig.bench.firmware.effective_limit() == 0 and len(starts(child.rig)) == sent
+        # Neither a lost dispatch nor an accepted Start without a report permits a certain shutdown.
+        assert child.durable()["metadata"]["control"]["start_pending"] is True
+        child.expect_uncertain_shutdown()
