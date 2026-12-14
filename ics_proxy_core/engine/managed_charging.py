@@ -112,6 +112,28 @@ class ManagedCharging:
         value: dict[str, Any] = self.journal.get("managed_test_charge", {})
         return value
 
+    # A parked Return would add a second unfinished request and preclude exact local Start recovery.
+    def expired_unbound_start(self) -> bool:
+        j, state = self.journal, self.state()
+        if (
+            state.get("kind") != "normal"
+            or state.get("source") != "local"
+            or state.get("expired_normal") is not True
+            or state.get("state") not in ("stopping", "expired")
+            or state.get("local_transaction") is not None
+            or j.get("control", {}).get("start_pending") is not True
+            or j.active() is not None
+        ):
+            return False
+        receipt = local_start_receipt(j)
+        return (
+            receipt.get("stage") in ("issued", "accepted")
+            and receipt.get("local") is None
+            and receipt.get("request_id") in (None, state.get("id"))
+            and isinstance(state.get("tag_digest"), str)
+            and receipt.get("digest") == state["tag_digest"]
+        )
+
     # Timed tests retain Pause through settlement; normal Start has its own deferred Return lifecycle.
     def return_blocked(self) -> bool:
         lease, state = self.lease, self.state()

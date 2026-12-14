@@ -878,3 +878,34 @@ async def test_return_requires_verified_paused_mode(
         assert status["desired_control"] == "app" and status["station_ceiling_a"] == 6
         assert test.controller.requests.receipt(request)["state"] == "completed"
         assert not starts(test.rig)
+
+
+# Intent: a failed normal Start must remain available for exact recovery even after a newer explicit Pause.
+# Why: an accepted Return cannot resolve an unbound Start and would become a second unfinished request.
+@pytest.mark.parametrize("paused", [True, False])
+async def test_return_cannot_obstruct_expired_unbound_start(tmp_path, tls, unused_tcp_port, monkeypatch, paused):
+    from ics_proxy_core.engine.managed_debt_recovery import debt_snapshot, local_start_candidate
+    from tests.charge_rig import ready
+
+    async with ready(tmp_path, tls, unused_tcp_port, monkeypatch, startup=1.3) as test:
+        c, j = test.controller, test.session.journal
+        request, attempt = uuid.uuid4().hex, uuid.uuid4().hex
+        c.command(request, "start", c.requests.intent().revision)
+        await c.charging.settle()
+        assert j.starts.receipt()["stage"] == "accepted"
+        await until(lambda: c.requests.receipt(request)["state"] == "uncertain", timeout=6)
+        if c.pause_task:
+            await c.pause_task
+        for _ in range(3):
+            await c.tick()
+        if paused:
+            c.command(uuid.uuid4().hex, "pause", c.requests.intent().revision)
+            await c.pause_task
+        expected = local_start_candidate(j, debt_snapshot(j, test.rig.spec, "local-start"))
+        before = c.requests.intent()
+        with pytest.raises(RecoveryRequiredError, match="unbound"):
+            c.command(attempt, "app_control", before.revision)
+        assert c.requests.receipt(attempt)["state"] == "not_found" and c.requests.intent() == before
+        assert local_start_candidate(j, debt_snapshot(j, test.rig.spec, "local-start")) == expected
+        assert j.active() is None and j.get("control")["start_pending"]
+        assert test.rig.bench.firmware.effective_limit() == 0 and len(starts(test.rig)) == 1

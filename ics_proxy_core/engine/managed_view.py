@@ -462,6 +462,8 @@ def _return_refusal(c: ManagedController, mode: str, status: dict[str, Any]) -> 
         return "return_pending"
     if c.current.pending():
         return "current_update_pending"
+    if c.charging.expired_unbound_start():
+        return "expired_unbound_start"
     if c.charging.return_blocked():
         return "managed_start_active"
     if not c.requests.has_capacity():

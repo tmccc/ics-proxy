@@ -235,6 +235,8 @@ class ControlDecisions:
         previous = controller.requests.existing(identifier, "app_control", revision)
         if previous is not None:
             return previous
+        if controller.charging.expired_unbound_start():
+            raise RecoveryRequiredError("return awaits reconciliation of the expired unbound local Start")
         if controller.charging.return_blocked():
             raise RecoveryRequiredError("return awaits timed test settlement")
         if controller.current.pending():
