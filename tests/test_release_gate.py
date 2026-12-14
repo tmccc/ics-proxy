@@ -24,7 +24,9 @@ def _run(name: str, status: str = "completed", conclusion: str | None = "success
 # Why: the aggregate job is the result that combines static, engine, and Home Assistant checks.
 def test_gate_uses_the_workflows_aggregate_check() -> None:
     workflow = Path(__file__).resolve().parents[1] / ".github/workflows/checks.yml"
-    jobs = yaml.safe_load(workflow.read_text())["jobs"]
+    config = yaml.safe_load(workflow.read_text())
+    assert config["run-name"] == "Checks ${{ github.ref }}"
+    jobs = config["jobs"]
     assert set(jobs["checks"]["needs"]) == {"static", "engine", "ha-layer"}
     assert gate.REQUIRED_CHECKS == (jobs["checks"].get("name", "checks"),)
 
@@ -42,7 +44,14 @@ def test_evaluate_waits_fails_or_passes() -> None:
 # Why: a pull-request check can exercise a synthetic merge rather than the commit chosen for release.
 def test_check_run_fetch_is_bound_to_workflow_push_and_full_commit(monkeypatch) -> None:
     sha = "a" * 40
-    right = {**_run("Checks"), "head_sha": sha, "event": "push", "id": 8}
+    right = {
+        **_run("Checks"),
+        "head_sha": sha,
+        "event": "push",
+        "id": 8,
+        "head_branch": "main",
+        "display_title": "Checks refs/heads/main",
+    }
     other_commit = {**right, "head_sha": "b" * 40, "id": 9}
     pull_request = {**right, "event": "pull_request", "id": 10}
 
@@ -124,3 +133,38 @@ def test_the_newest_run_of_a_check_decides() -> None:
     assert gate.evaluate([passed, skipped])[0] == "pass"
     assert gate.evaluate([pending, passed, skipped])[0] == "pending"
     assert gate.evaluate([{**skipped, "id": 4}, passed])[0] == "fail"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("outcome", ["failure", "cancelled", "pending", "missing", "success"])
+def test_main_and_tag_have_independent_results(monkeypatch, reverse, outcome):
+    sha, tag = "a" * 40, "v0.3.0-rc13"
+    main = dict(
+        _run("checks"), head_sha=sha, event="push", head_branch="main", id=101, display_title="Checks refs/heads/main"
+    )
+    release = dict(main, head_branch=tag, display_title=f"Checks refs/tags/{tag}", id=100)
+    branch = dict(release, id=102, display_title=f"Checks refs/heads/{tag}")
+    rows = [main, branch, dict(release, head_sha="b" * 40), dict(release, event="pull_request")]
+    if outcome != "missing":
+        rows.append(dict(release, status="queued" if outcome == "pending" else "completed", conclusion=outcome))
+    if reverse:
+        rows.reverse()
+    monkeypatch.setattr(
+        gate.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout="\n".join(map(json.dumps, rows)))
+    )
+    runs = gate._fetch_push_runs("example/ics-proxy", sha, timeout=1, tag=tag)
+    assert {r["id"] for r in runs} == ({101} if outcome == "missing" else {100, 101})
+    expected = {"success": "pass", "missing": "pending", "pending": "pending"}.get(outcome, "fail")
+    assert gate.evaluate(runs, ("checks", f"checks on {tag}"))[0] == expected
+    if expected != "pending":
+        assert gate.main(["example/ics-proxy", sha, "--tag", tag]) == (0 if expected == "pass" else 1)
+
+
+def test_latest_attempt_is_scoped_to_its_ref():
+    tag = dict(_run("checks", conclusion="failure"), id=100, head_branch="v0.3.0-rc13", run_attempt=1)
+    main = dict(_run("checks"), id=101, head_branch="main")
+    rerun = dict(tag, run_attempt=2, conclusion="success")
+    assert gate.evaluate([main, tag])[0] == "fail"
+    assert gate.evaluate([rerun, main, tag])[0] == "pass"
+    assert gate.evaluate([rerun, dict(main, conclusion="failure"), tag])[0] == "fail"
+    assert gate.evaluate([dict(rerun, status="in_progress"), main, tag])[0] == "pending"

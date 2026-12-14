@@ -5,7 +5,7 @@ The ``checks`` job in ``.github/workflows/checks.yml`` succeeds only once static
 routine engine and both Home Assistant legs pass. Live deployment requires the
 complete source-bound qualification audit used by ``tools/validate.py``::
 
-    python tools/release_gate.py <owner/repo> <sha> [--timeout 900]
+    python tools/release_gate.py <owner/repo> <sha> [--tag vX.Y.Z] [--timeout 900]
 
 Use a full commit SHA and an authenticated ``gh`` session with access to the repository.
 """
@@ -28,25 +28,27 @@ REQUIRED_CHECKS: tuple[str, ...] = ("checks",)
 # A missing or unfinished check must wait; only a finished check that is not a success fails at once.
 def evaluate(check_runs: Sequence[Mapping[str, object]], required: Sequence[str] = REQUIRED_CHECKS) -> tuple[str, str]:
     """Return ``(state, detail)`` where state is ``pass``, ``fail`` or ``pending``."""
-    by_name: dict[str, Mapping[str, object]] = {}
-    # A check can run more than once on a commit. The newest run owns the current outcome.
-    for run in sorted(check_runs, key=lambda item: int(str(item.get("id") or 0))):
-        by_name[str(run.get("name"))] = run
+    # Only a newer run or attempt on the same ref can replace a prior result.
+    latest: dict[tuple[str, str], Mapping[str, object]] = {}
+    for run in sorted(check_runs, key=lambda r: (int(str(r.get("id") or 0)), int(str(r.get("run_attempt") or 1)))):
+        latest[str(run.get("name")), str(run.get("head_branch") or "")] = run
     pending: list[str] = []
     for name in required:
-        run = by_name.get(name)
-        if run is None or run.get("status") != "completed":
+        matches = [row for (key, _), row in latest.items() if key == name]
+        if not matches:
             pending.append(name)
-            continue
-        if run.get("conclusion") != "success":
-            return "fail", f"{name} concluded {run.get('conclusion')}"
+        for run in matches:
+            if run.get("status") != "completed":
+                pending.append(name)
+            elif run.get("conclusion") != "success":
+                return "fail", f"{name} concluded {run.get('conclusion')}"
     if pending:
         return "pending", "waiting for " + ", ".join(pending)
     return "pass", "all required checks succeeded"
 
 
 # The push workflow checks the commit that GitHub received. Restrict the result to that workflow and exact SHA.
-def _fetch_push_runs(repo: str, sha: str, *, timeout: float) -> list[dict[str, object]]:
+def _fetch_push_runs(repo: str, sha: str, *, timeout: float, tag: str | None = None) -> list[dict[str, object]]:
     out = subprocess.run(
         [
             "gh",
@@ -62,7 +64,17 @@ def _fetch_push_runs(repo: str, sha: str, *, timeout: float) -> list[dict[str, o
         timeout=timeout,
     ).stdout
     runs = (json.loads(line) for line in out.splitlines() if line.strip())
-    return [{**run, "name": "checks"} for run in runs if run.get("head_sha") == sha and run.get("event") == "push"]
+    results = []
+    for run in runs:
+        if run.get("head_sha") != sha or run.get("event") != "push":
+            continue
+        # head_branch alone cannot distinguish a branch and a tag with the same short name.
+        title, ref = run.get("display_title"), run.get("head_branch")
+        if ref == "main" and title == "Checks refs/heads/main":
+            results.append({**run, "name": "checks"})
+        elif tag and ref == tag and title == f"Checks refs/tags/{tag}":
+            results.append({**run, "name": f"checks on {tag}"})
+    return results
 
 
 # Poll the check runs until the gate passes, fails or the timeout ends.
@@ -97,6 +109,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo")
     parser.add_argument("sha")
+    parser.add_argument("--tag", help="also require the push checks for this exact release tag")
     parser.add_argument("--timeout", type=float, default=900.0)
     args = parser.parse_args(argv)
     sha = args.sha.lower()
@@ -104,7 +117,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("provide a full release commit SHA")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("provide a finite positive timeout")
-    ok, detail = wait_for_gate(lambda remaining: _fetch_push_runs(args.repo, sha, timeout=remaining), args.timeout)
+    required = REQUIRED_CHECKS
+    if args.tag is not None:
+        if not re.fullmatch(r"v[0-9]+[.][0-9]+[.][0-9]+(?:-rc[0-9]+)?", args.tag):
+            parser.error("provide the exact release tag")
+        required = (*required, f"checks on {args.tag}")
+    ok, detail = wait_for_gate(
+        lambda remaining: _fetch_push_runs(args.repo, sha, timeout=remaining, tag=args.tag),
+        args.timeout,
+        required=required,
+    )
     print(("RELEASE GATE OK: " if ok else "RELEASE GATE FAILED: ") + detail, file=sys.stderr if not ok else sys.stdout)
     return 0 if ok else 1
 

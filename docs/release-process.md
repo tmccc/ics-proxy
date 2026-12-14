@@ -129,3 +129,12 @@ proxy returned.
 After reconnecting, check that the proxy does not start another session for that window. Retain the redacted
 evidence with the source commit and firmware version. The clock cases cover an unsynchronized host after
 power loss and a loss of synchronization before Start.
+
+## Check the hosted release results
+
+Before tagging, run `python tools/release_gate.py OWNER/REPO FULL_SHA` for the main push.
+After tagging, run `python tools/release_gate.py OWNER/REPO FULL_SHA --tag vX.Y.Z` with the
+exact published tag. The second invocation requires successful push runs for both main and the tag
+at the same commit. The workflow run title includes the full ref so a similarly named branch cannot
+supply the tag result. Runs predating that title are ineligible. Keep the complete offline qualification
+evidence for the same source.

@@ -1,5 +1,6 @@
 # Modified for the standalone iCS proxy repository.
 name: Checks
+run-name: Checks ${{ github.ref }}
 
 "on":
   push:
