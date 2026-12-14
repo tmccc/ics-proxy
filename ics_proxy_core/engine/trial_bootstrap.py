@@ -16,7 +16,6 @@ EMPTY_BOOTSTRAP_TABLES = frozenset(
         "delivery_replies",
         "delivery_reply_authorization",
         "transient_delivery_retries",
-        "report_timeouts",
         "mutations",
         "vendor_command_scope",
         "vendor_profile_effects",

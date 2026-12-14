@@ -6,6 +6,7 @@ import math
 import re
 import time
 from dataclasses import replace
+from typing import Any
 
 from ..frames import Frame
 from .managed_stop_delivery import REJECTION, stop_identity
@@ -116,6 +117,7 @@ def retry_deferred(journal: Journal, item: Delivery, waits: dict[str, tuple[floa
 # Only these already retryable reports can wait on a silent connection. Start has its own ambiguity rules.
 SILENCE_REPORTS = frozenset(("MeterValues", "StatusNotification", "StopTransaction"))
 MAX_SILENCE_INTERVAL = 300.0
+SILENCE_KEY = "cloud_report_timeout"
 
 
 # Bind both the local report and its translated vendor transaction to the original delivery token.
@@ -129,6 +131,25 @@ def _silence_delay(attempts: int) -> float:
     return min(MAX_SILENCE_INTERVAL, RETRY_INTERVAL * (1 << min(10, attempts - 1)))
 
 
+# FIFO delivery has only one unanswered head. Its retry metadata retires with the original reply.
+def _silent_head(journal: Journal) -> dict[str, Any] | None:
+    row = journal.get(SILENCE_KEY)
+    if row is None:
+        return None
+    if (
+        not isinstance(row, dict)
+        or not isinstance(row.get("action"), str)
+        or row.get("action") not in SILENCE_REPORTS
+        or not isinstance(row.get("token"), str)
+        or not isinstance(row.get("identity"), str)
+        or type(row.get("attempts")) is not int
+        or row["attempts"] < 1
+        or any(type(row.get(k)) not in (int, float) or not math.isfinite(row[k]) for k in ("first_epoch", "next_epoch"))
+    ):
+        raise RecoveryRequiredError("invalid cloud timeout evidence")
+    return row
+
+
 # A missing answer is not a correlated InternalError. Leave the original report inflight for late evidence.
 def defer_silent_report(journal: Journal, item: Delivery, waits: dict[str, tuple[float, float]]) -> None:
     with journal.atomic():
@@ -136,14 +157,21 @@ def defer_silent_report(journal: Journal, item: Delivery, waits: dict[str, tuple
             raise RecoveryRequiredError("unanswered report no longer owns the sent head")
         identity = _sent_identity(journal, item)
         now = time.time()
-        row = journal.db.execute("SELECT * FROM report_timeouts WHERE token=?", (item.token,)).fetchone()
+        row = _silent_head(journal)
         if row is not None and row["identity"] != identity:
             raise RecoveryRequiredError("unanswered cloud report changed")
         attempts, first = (row["attempts"] + 1, row["first_epoch"]) if row else (1, now)
         delay = _silence_delay(attempts)
-        journal.db.execute(
-            "INSERT OR REPLACE INTO report_timeouts VALUES(?,?,?,?,?)",
-            (item.token, identity, attempts, first, now + delay),
+        journal.put(
+            SILENCE_KEY,
+            {
+                "identity": identity,
+                "token": item.token,
+                "action": item.action,
+                "attempts": attempts,
+                "first_epoch": first,
+                "next_epoch": now + delay,
+            },
         )
     waits.clear()
     waits[item.token] = now + delay, time.monotonic() + delay
@@ -153,18 +181,12 @@ def defer_silent_report(journal: Journal, item: Delivery, waits: dict[str, tuple
 def silence_deferred(journal: Journal, item: Delivery, waits: dict[str, tuple[float, float]]) -> bool:
     if item.action not in SILENCE_REPORTS or item.state not in ("queued", "inflight"):
         return False
-    row = journal.db.execute("SELECT * FROM report_timeouts WHERE token=?", (item.token,)).fetchone()
+    row = _silent_head(journal)
     if row is None:
         waits.clear()
         return False
     attempts, due = row["attempts"], row["next_epoch"]
-    if (
-        type(attempts) is not int
-        or attempts < 1
-        or type(due) not in (int, float)
-        or not math.isfinite(due)
-        or row["identity"] != _sent_identity(journal, item)
-    ):
+    if row["token"] != item.token or row["action"] != item.action or row["identity"] != _sent_identity(journal, item):
         raise RecoveryRequiredError("invalid unanswered cloud report binding")
     previous = waits.get(item.token)
     if previous is None or previous[0] != due:
@@ -176,10 +198,10 @@ def silence_deferred(journal: Journal, item: Delivery, waits: dict[str, tuple[fl
 
 # Only publish a bounded summary of the oldest outstanding report. No identifiers or meter data leave the owner.
 def report_delay(journal: Journal) -> dict[str, object] | None:
-    row = journal.db.execute(
-        "SELECT action,attempts,first_epoch,next_epoch FROM report_timeouts JOIN outbox USING(token) "
-        "WHERE seq=(SELECT min(seq) FROM outbox)"
-    ).fetchone()
+    try:
+        row = _silent_head(journal)
+    except RecoveryRequiredError:
+        return {"outcome": "invalid_retry_record"}
     if row is None:
         return None
     now = time.time()

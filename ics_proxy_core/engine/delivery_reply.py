@@ -9,7 +9,7 @@ from .managed_start_delivery import ATTEMPTS, RETRIES
 from .managed_stop_delivery import approved_stop_metadata
 from .policy import DeniedError
 from .store import Delivery, Journal, RecoveryRequiredError, encoded
-from .transient_delivery import can_retry_call_error
+from .transient_delivery import SILENCE_KEY, can_retry_call_error
 
 
 # StopTransaction confirms delivery with an empty object or optional authorization metadata.
@@ -86,6 +86,9 @@ class DeliveryReply:
                 "INSERT INTO delivery_replies VALUES(?,?,?,?,?)",
                 (self.token, self.action, self.payload, self.transaction, encoded(self.answer)),
             )
+            delay = journal.get(SILENCE_KEY)
+            if isinstance(delay, dict) and delay.get("token") == self.token:
+                journal.db.execute("DELETE FROM meta WHERE key=?", (SILENCE_KEY,))
             if self.authorization is not None:
                 journal.db.execute(
                     "INSERT INTO delivery_reply_authorization VALUES(?,?,?)",

@@ -8,6 +8,7 @@ from itertools import chain
 from .events import OBSERVATION_ACTIONS
 from .managed_sources import awaiting_owner_start
 from .store import Journal
+from .transient_delivery import SILENCE_KEY
 
 
 # Routine observations wait for delivery without owning or changing any physical command.
@@ -34,14 +35,14 @@ def awaiting_known_stops(journal: Journal) -> bool:
 
 # Recovered or refused Stops still require acknowledgement before the charger can open another session.
 def queued_known_stops(journal: Journal) -> bool:
+    delayed = journal.get(SILENCE_KEY, {})
     return (
         not journal.pending_recovered_cloud_stop()
         and not journal.db.execute(
             "SELECT 1 FROM transient_delivery_retries JOIN outbox USING(token) WHERE action='StopTransaction' LIMIT 1"
         ).fetchone()
-        and not journal.db.execute(
-            "SELECT 1 FROM report_timeouts JOIN outbox USING(token) WHERE action='StopTransaction' LIMIT 1"
-        ).fetchone()
+        and isinstance(delayed, dict)
+        and delayed.get("action") != "StopTransaction"
         and _known_stops(journal, ("queued",))
     )
 
