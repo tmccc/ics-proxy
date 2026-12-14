@@ -222,6 +222,7 @@ class ControlDecisions:
         self.control, self.journal, self.peer = control, control.journal, control.peer
         self._protective_stop_scope: tuple[int, str | None, int] | None = None
         self._protective_stop_tickets: set[str] = set()
+        self._expired_zero_claim: tuple[str, ControlIntent, object, ControlScope | None] | None = None
         self.schedule = ScheduleControl(self)
         self.recovery = RecoveryControl(self)
         self.shutdown_requested = False
@@ -1777,8 +1778,10 @@ class ControlDecisions:
                     and internal.get("epoch") == g._charger_epoch
                     and internal.get("boot") == g.boot_observation
                 )
-                return ticket, owned
-            return g.controls._claim(True, stopping=True)[1], True
+                return ticket, owned or self._expired_zero_claim == (ticket, expected, identifier, connection)
+            _, ticket = g.controls._claim(True, stopping=True)
+            self._expired_zero_claim = (ticket, expected, identifier, connection)
+            return ticket, True
 
         ticket, owned = c.commands.decide(claim, priority=CommandPriority.RESTRICT)
 
@@ -2404,8 +2407,14 @@ class ControlDecisions:
             c.commands.decide(require_fresh_target, priority=CommandPriority.RESTRICT)
             return StopProof(require_fresh_target)
 
+        # A failed zero can leave our own protective Stop ticket awaiting a later verified zero.
+        def remember_claim(ticket: str) -> None:
+            self._expired_zero_claim = (ticket, scope.intent, scope.identifier, scope.connection)
+
         if self.stop_work_needed(scope.local, station_flowing=station_flowing):
-            await self.control.stop(expected_local=scope.local, guard=guard, prove_stop=prove_stop)
+            await self.control.stop(
+                expected_local=scope.local, guard=guard, prove_stop=prove_stop, on_claim=remember_claim
+            )
 
     # Shared Stop decision and dispatch
 
