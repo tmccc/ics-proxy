@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import sqlite3
 import time
+from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 from .control_decisions import StopDecision
@@ -82,6 +83,7 @@ def protocol_snapshot(c: ManagedController) -> dict[str, Any]:
             "fault": runtime.charger_fault.snapshot(),
             "reply_clock": gateway.charger_clock.source,
             "composite_time_outside_coverage": gateway.controls.composite_time_outside_coverage,
+            "release_timing": asdict(gateway.controls.release_timing),
         },
         "cloud": {"rpc": gateway.vendor.diagnostics.snapshot(), "fault": runtime.vendor_fault.snapshot()},
         "reconnects": runtime.reconnects,

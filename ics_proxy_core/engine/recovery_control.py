@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from .native_bounded_handover import NativeBoundedHandover
     from .ordinary_recovery import OrdinaryRecovery
     from .recovery_contracts import AuthorityStamp
+    from .release_attempt import ReleaseAttempt
     from .runtime import ConnectionRuntime
     from .trial_handover_evidence import HandoverEvidence
     from .trial_session import TrialSession
@@ -836,6 +837,38 @@ class RecoveryControl:
         elif native.physical.transaction_open:
             return Pending(Prerequisite.LIFECYCLE, "ordinary idle recovery cannot adopt a new native transaction")
         return j.get(KEY), local
+
+    # Automatic also covers current changes, offline Pause and continuing sessions. Only check an idle introduction.
+    def idle_reconnect(self, c: ManagedController, attempt: ReleaseAttempt) -> bool:
+        hold = self.journal.get(KEY, {})
+        return (
+            attempt.purpose == "automatic"
+            and attempt.intent.mode == "app"
+            and attempt.request_id is None
+            and attempt.continuing_local is None
+            and hold.get("reason") == "restricted_introduction"
+            and hold.get("local") is None
+            and hold.get("owner_closure") is None
+            and c.ordinary.active()
+            and c.ordinary.ordinary()
+        )
+
+    # The check cannot claim a ticket. A changed charger, owner, cloud, queue or lifecycle retires the read.
+    def reconnect_zero_decision(
+        self, c: ManagedController, attempt: ReleaseAttempt, stamp: AuthorityStamp
+    ) -> GateDecision:
+        controls = c.session.gateway.controls
+        state = self.journal.control.read()
+        if (
+            c.authority() != stamp
+            or not self.idle_reconnect(c, attempt)
+            or not state.explicit_local_hold
+            or state.values.get("uncertain")
+            or not controls.ready
+            or controls.desired() != 0
+        ):
+            return Pending(Prerequisite.SUPERSEDED, "idle reconnect lost its verified zero hold")
+        return controls.decisions.release_positive_decision(c, attempt)
 
     # Settle the recovery receipt only for the release that completed.
     def settle_ordinary(self, ordinary: OrdinaryRecovery) -> bool:

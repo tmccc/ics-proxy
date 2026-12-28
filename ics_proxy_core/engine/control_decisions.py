@@ -686,6 +686,9 @@ class ControlDecisions:
                         else "release unconfirmed",
                         "at_epoch": time.time(),
                         "charger_rpc": g.charger.diagnostics.snapshot(),
+                        "release_timing": asdict(attempt.timing),
+                        "positive_verified": result.effects.positive_verified,
+                        "rollback_verified": result.effects.zero_verified,
                     },
                 )
             except sqlite3.Error:

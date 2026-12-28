@@ -19,7 +19,14 @@ from ..constants import HUB_PROFILE_ID, MANAGED_DEFAULT_CURRENT_A
 from ..frames import Frame
 from .command_outcomes import transaction_reply_status
 from .command_processor import CommandPriority, CommandProcessor
-from .composite import CompositeCoverageError, ExcessiveCompositeError, FutureScheduleError, verify_composite
+from .composite import (
+    CompositeCoverageError,
+    CompositeTiming,
+    ExcessiveCompositeError,
+    FutureScheduleError,
+    ReleaseTiming,
+    verify_composite,
+)
 from .connection_scope import CloudAttemptScope
 from .control_decisions import (
     ControlDecisions,
@@ -33,6 +40,7 @@ from .managed_intent import decode_intent, read_pause_claim
 from .policy import DeniedError, Policy, number
 from .recovery_contracts import (
     ALLOW,
+    CallResult,
     CapPending,
     FailureKind,
     GateDecision,
@@ -147,6 +155,8 @@ class LocalControl:
         self._confirmed: tuple[int, str | None, float] | None = None
         self.composite_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
         self.composite_time_outside_coverage = False
+        self.composite_clock_source: Callable[[], str] = lambda: "unverified"
+        self.release_timing = ReleaseTiming()
         self._revision = 0
         self._operations: set[asyncio.Task[Any]] = set()
         self._completions: set[asyncio.Task[Any]] = set()
@@ -334,7 +344,13 @@ class LocalControl:
 
     # A normal source wait can stop preparation, the actual Set, or a later composite without erasing prior effects.
     async def _cap_result(
-        self, call: ResultCall, limit: float, epoch: int, *, guard: Guard | None = None
+        self,
+        call: ResultCall,
+        limit: float,
+        epoch: int,
+        *,
+        guard: Guard | None = None,
+        release: ReleaseAttempt | None = None,
     ) -> Reply | CapPending:
         boot = self.boot()
         if limit > 0 and self.journal.phase.starting:
@@ -397,7 +413,7 @@ class LocalControl:
         pending = self.peer.decide(accept_profile)
         if pending is not None:
             return CapPending(pending)
-        verification = await self._verify_ceiling_result(call, limit, check)
+        verification = await self._verify_ceiling_result(call, limit, check, release=release)
         if verification is not None:
             return CapPending(verification)
         pending = self._confirm_ceiling(epoch, boot, limit, check)
@@ -416,28 +432,78 @@ class LocalControl:
         priority = CommandPriority.RESTRICT if limit == 0 else CommandPriority.NORMAL
         return self.peer.decide(confirm, priority=priority)
 
+    # Keep the zero hold and leave retries to subsequent owner polls with fresh authority and native proof.
+    async def verify_reconnect_zero(self, guard: Guard) -> Pending | None:
+        # A read-only check still yields the wire to a new Pause or Stop before dispatch.
+        async def read(action: str, payload: dict[str, Any]) -> CallResult:
+            return await self.peer.call_result(action, payload, priority=1, check=guard)
+
+        return await self._verify_ceiling_result(read, 0, guard, preflight=True)
+
+    # Bind diagnostics and retry timing to this actual call, never to another worker's in-flight release.
+    async def _verify_ceiling_result(
+        self,
+        call: ResultCall,
+        limit: float,
+        check: Guard,
+        *,
+        release: ReleaseAttempt | None = None,
+        preflight: bool = False,
+    ) -> Pending | None:
+        timing = CompositeTiming()
+        adaptive = False
+        if preflight:
+            self.release_timing = ReleaseTiming(preflight=timing)
+        elif release is not None:
+            if limit > 0:
+                release.timing.positive = timing
+                adaptive = release.preflight_timing_checked
+            else:
+                release.timing.rollback = timing
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        try:
+            pending = await self._read_composite(call, limit, check, timing, preflight, adaptive)
+            if pending is not None:
+                timing.outcome = "deferred"
+            return pending
+        finally:
+            timing.elapsed_ms = round((loop.time() - started) * 1000)
+
     # Each composite and retry revalidates current ownership and may return an ordinary prerequisite as data.
-    async def _verify_ceiling_result(self, call: ResultCall, limit: float, check: Guard) -> Pending | None:
+    async def _read_composite(
+        self, call: ResultCall, limit: float, check: Guard, timing: CompositeTiming, preflight: bool, adaptive: bool
+    ) -> Pending | None:
         loop = asyncio.get_running_loop()
         retry_deadline: float | None = None
+        priority = CommandPriority.RESTRICT if limit == 0 and not preflight else CommandPriority.NORMAL
         for attempt in range(3):
-            decision = check()
+            decision = self.peer.decide(check) if preflight else check()
             if isinstance(decision, Pending):
                 return decision
+            if retry_deadline is not None and retry_deadline <= loop.time():
+                timing.outcome = "deadline"
+                raise UnavailableError("composite verification retry budget expired")
+            timing.attempts += 1
+            timing.outcome = "unconfirmed"
             if retry_deadline is None:
                 verification = await call("GetCompositeSchedule", commands.get_composite_schedule(1, 60))
             else:
-                remaining = retry_deadline - loop.time()
-                if remaining <= 0:
-                    raise UnavailableError("composite verification retry budget expired")
                 try:
-                    async with asyncio.timeout(remaining):
+                    async with asyncio.timeout_at(retry_deadline):
                         verification = await call("GetCompositeSchedule", commands.get_composite_schedule(1, 60))
                 except TimeoutError:
+                    timing.outcome = "deadline"
                     raise UnavailableError("composite verification retry budget expired") from None
             completed_at = self.composite_clock()
             if isinstance(verification, NotSent):
                 return verification.pending
+            # A busy event loop can resume the read before scheduling its already-due timeout callback.
+            if adaptive and retry_deadline is not None and loop.time() >= retry_deadline:
+                timing.outcome = "deadline"
+                raise UnavailableError("composite verification retry budget expired")
+            source = self.composite_clock_source()
+            timing.clock_source = source if source in ("synchronized", "holdover", "unverified") else "unknown"
 
             # Use the schedule and exact owner together, with the receipt time captured before the decision.
             def accept_composite(verification: Reply) -> Pending | None:
@@ -445,22 +511,36 @@ class LocalControl:
                 if isinstance(decision, Pending):
                     return decision
                 try:
-                    verify_composite(verification.frame, limit, completed_at)
-                except CompositeCoverageError:
+                    verify_composite(verification.frame, limit, completed_at, timing=timing)
+                except CompositeCoverageError as error:
+                    timing.outcome = "future" if isinstance(error, FutureScheduleError) else "expired"
                     self.composite_time_outside_coverage = True
                     raise
+                except ExcessiveCompositeError:
+                    timing.outcome = "excessive"
+                    raise
+                except UnavailableError, DeniedError:
+                    timing.outcome = "invalid"
+                    raise
+                timing.outcome = "verified"
                 self.composite_time_outside_coverage = False
                 return None
 
             try:
-                priority = CommandPriority.RESTRICT if limit == 0 else CommandPriority.NORMAL
                 return self.peer.decide(lambda: accept_composite(verification), priority=priority)
             except FutureScheduleError as error:
+                if preflight:
+                    raise
                 if error.ahead_seconds > 1 or attempt == 2:
                     raise UnavailableError("composite schedule remains outside present coverage") from None
                 if retry_deadline is None:
                     retry_deadline = loop.time() + COMPOSITE_RETRY_SECONDS
-                wait_until = min(loop.time() + 0.25, retry_deadline)
+                wait = 0.25
+                if adaptive and attempt == 1:
+                    # Extend only when the one-second budget still leaves 200 ms for the last fresh read.
+                    room = retry_deadline - loop.time() - 0.2
+                    wait = max(wait, min(0.55, error.ahead_seconds + 0.025, room))
+                wait_until = min(loop.time() + wait, retry_deadline)
                 while loop.time() < wait_until:
                     decision = check()
                     if isinstance(decision, Pending):
@@ -1079,6 +1159,9 @@ class LocalControl:
             with context if context is not None else nullcontext():
                 if attempt is not None:
                     self.release_attempt = attempt
+                    if attempt.preflight_timing_checked:
+                        attempt.timing.preflight = self.release_timing.preflight
+                    self.release_timing = attempt.timing
                 pending = await self._release(
                     acknowledge_uncertainty, guard, rollback_guard, attempt=attempt, handoff=handoff
                 )
@@ -1178,7 +1261,7 @@ class LocalControl:
                         restoring_zero = True
 
                     self.peer.decide(hold, priority=CommandPriority.RESTRICT)
-                    rollback = await self._cap_result(call, 0, epoch)
+                    rollback = await self._cap_result(call, 0, epoch, release=attempt)
                     if isinstance(rollback, CapPending):
                         raise RecoveryRequiredError("owned release rollback did not reach verified zero")
 
@@ -1195,6 +1278,8 @@ class LocalControl:
                         call,
                         number(previous.get("resume_limit", self._resume_default), self.policy.max_current_a),
                         epoch,
+                        guard=check if attempt is not None and attempt.preflight_timing_checked else None,
+                        release=attempt,
                     )
 
                     pending = self.peer.decide(

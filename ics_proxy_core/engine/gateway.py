@@ -191,6 +191,7 @@ class Gateway:
             journal, self.charger, self.policy, lambda: self._charger_epoch, lambda: self.boot_observation
         )
         self.controls.composite_clock = self.charger_clock.now
+        self.controls.composite_clock_source = lambda: self.charger_clock.source
         self.authorisation = VendorAuthorisation(journal, self.policy.vendor_tag_ttl_s)
         self.auth_info = InfoBook(journal, protected_tags=self.policy.allowed_tags)
         self.start_reports: StartReports | None = None

@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from functools import partial
+from time import monotonic
 from typing import TYPE_CHECKING
 
+from .composite import STATION_COMPOSITE_FAULT, ExcessiveCompositeError, FutureScheduleError
 from .connection_scope import current_control_scope
 from .managed_intent import ControlIntent, ReturnSettlement
 from .policy import DeniedError
@@ -36,6 +38,7 @@ class RecoveryCoordinator:
         self.c = controller
         self._task: asyncio.Task[RestoreProgress] | None = None
         self._return_settlement: ReturnSettlement | None = None
+        self._timing_retry: tuple[AuthorityStamp, float, int] | None = None
 
     # Concurrent polls observe the existing owned completion instead of preparing or settling the same work twice.
     def pending(self) -> bool:
@@ -255,8 +258,6 @@ class RecoveryCoordinator:
                 return RestoreProgress(RestoreState.WAITING, resumed)
         ticket = j.get("control", {}).get("ticket")
         lifecycle = j.lifecycle_position()
-        native = await c.native.read_result(closed=continuing_local is None)
-
         attempt = ReleaseAttempt(
             "automatic" if expected_intent.mode == "app" or offline_pause else "explicit",
             expected_intent,
@@ -268,7 +269,43 @@ class RecoveryCoordinator:
             continuing_local=continuing_local,
             lifecycle=lifecycle,
         )
+        if not offline_pause and decisions.recovery.idle_reconnect(c, attempt):
+            pending = await self._check_reconnect_zero(attempt)
+            if pending is not None:
+                return RestoreProgress(RestoreState.WAITING, pending)
+            attempt.preflight_timing_checked = True
+        # A read of the effective profile never substitutes for fresh independent closed-zero evidence.
+        native = await c.native.read_result(closed=continuing_local is None)
         return c.commands.decide(lambda: decisions.prepare_release_attempt(c, attempt, native))
+
+    # Yield the wire lane and the recovery task between polls. The delay can only postpone a read.
+    async def _check_reconnect_zero(self, attempt: ReleaseAttempt) -> Pending | None:
+        c = self.c
+        controls = c.session.gateway.controls
+        stamp = AuthorityStamp(attempt.intent, attempt.scope, attempt.control_revision, attempt.before_ticket)
+        guard = partial(controls.decisions.recovery.reconnect_zero_decision, c, attempt, stamp)
+        decision = c.commands.decide(guard)
+        if isinstance(decision, Pending):
+            return decision
+        wait = Pending(Prerequisite.ZERO_PROOF, "idle reconnect awaits a current zero schedule")
+        delay = 1
+        if self._timing_retry is not None and self._timing_retry[0] == stamp:
+            _, after, delay = self._timing_retry
+            if monotonic() < after:
+                return wait
+        try:
+            pending = await controls.verify_reconnect_zero(guard)
+        except FutureScheduleError:
+            # A dated-in-the-future zero cannot authorise a positive write. Never sleep inside the gate.
+            self._timing_retry = (stamp, monotonic() + delay, min(30, delay * 2))
+            return wait
+        except ExcessiveCompositeError:
+            c.fault(STATION_COMPOSITE_FAULT)
+            await c.hold_fault()
+            return Pending(Prerequisite.RECONCILIATION, "charger reported current above the reconnect hold")
+        if pending is None:
+            self._timing_retry = None
+        return pending
 
     # The wire child records possible dispatch and publishes the result under the original scope.
     async def _run_release(self, attempt: ReleaseAttempt, offline_pause: bool) -> RestoreProgress:

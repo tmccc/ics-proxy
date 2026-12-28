@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime
 from sys import float_info
 
@@ -10,6 +11,26 @@ from .policy import DeniedError, number
 from .rpc import UnavailableError
 
 STATION_COMPOSITE_FAULT = "station_composite_current_exceeded"
+
+
+@dataclass
+class CompositeTiming:
+    """One verification phase, with up to three signed schedule-start offsets and no peer payloads."""
+
+    outcome: str = "unconfirmed"
+    attempts: int = 0
+    elapsed_ms: int = 0
+    clock_source: str | None = None
+    offsets_ms: list[float] = field(default_factory=list)
+
+
+@dataclass
+class ReleaseTiming:
+    """An earlier positive failure remains visible when the same release verifies its rollback."""
+
+    preflight: CompositeTiming | None = None
+    positive: CompositeTiming | None = None
+    rollback: CompositeTiming | None = None
 
 
 class CompositeCoverageError(UnavailableError):
@@ -30,7 +51,9 @@ class ExcessiveCompositeError(UnavailableError):
 
 
 # Validate every period and limit before distinguishing a future interval from an invalid or unsafe response.
-def verify_composite(frame: Frame, limit: float, completed_at: datetime) -> None:
+def verify_composite(
+    frame: Frame, limit: float, completed_at: datetime, *, timing: CompositeTiming | None = None
+) -> None:
     if len(frame) != 3 or frame[0] != 3 or not isinstance(frame[2], dict):
         raise UnavailableError("charger did not confirm an effective ampere ceiling")
     result = frame[2]
@@ -80,6 +103,8 @@ def verify_composite(frame: Frame, limit: float, completed_at: datetime) -> None
         age = (completed_at - start).total_seconds()
     except ValueError:
         raise UnavailableError("composite schedule requires valid timezone-aware coverage") from None
+    if timing is not None:
+        timing.offsets_ms.append(round(-age * 1000, 3))
     if age < 0:
         if exceeds_limit:
             raise UnavailableError("future schedule exceeds the requested ceiling")

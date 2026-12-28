@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
+from .composite import ReleaseTiming
 from .connection_scope import CloudAttemptScope
 from .managed_intent import ControlIntent
 from .recovery_contracts import (
@@ -50,6 +51,8 @@ class ReleaseAttempt:
     continuing_local: int | None = None
     wires: OwnerWireScope | None = None
     lifecycle: tuple[int, int | None] | None = None
+    preflight_timing_checked: bool = False
+    timing: ReleaseTiming = field(default_factory=ReleaseTiming, compare=False)
 
     # The positive reply belongs to the exact issued Set, even if rollback later sends a different Set to zero.
     @property
