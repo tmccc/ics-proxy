@@ -234,6 +234,14 @@ The following status details can help distinguish a wait for evidence from a con
 - For `check_missing_stop_report`, compare the charge history and actual session with the named transaction.
   Keep the charger held and retain the journal for inspection if the report never arrives. Idle readings,
   a reconnect or another Pause cannot substitute for that report. Do not invent a Stop or edit the journal.
+- After an idle charger reconnect, the proxy can wait at zero while the charger's effective schedule
+  starts in the future. The proxy repeats the read on later polls, spacing retries up to 30 seconds apart.
+  It rechecks the connection, session and control authority each time. No Start is issued by this check.
+  A new Pause supersedes restoration. The offline Start and its session-specific cutoff remain separate.
+- For a timing problem, inspect `diagnostics.protocol.charger.release_timing`. The preflight, positive
+  verification and rollback each report their own result, number of reads, elapsed milliseconds, clock
+  source and start offsets. Positive offsets mean a schedule began after the corresponding reply arrived.
+  A fresh read must cover the present instant even when an earlier schedule would now apply.
 - For `owner_release_unconfirmed`, verify charger state, inspect the failed Return and request a fresh
   **Pause charger**. Wait for verified zero and closure and resolve any outstanding fault before asking
   for Return again. There is no automatic retry of the failed Return.

@@ -2,8 +2,16 @@
 
 ## Unreleased
 
+## 0.3.0-rc14
+
+- Check the effective zero limit before restoring app control on an idle charger reconnect. Leave
+  the offer at zero and retry the read later if the reported schedule has not begun.
+- Time the final verification read to allow a small clock difference to settle within the existing
+  deadline. Keep the exact charger, session and ownership checks and the independent outage cutoff.
+- Distinguish confirmation of the restored limit from rollback to zero in the proxy diagnostics.
 - Verify standalone backups after a documented change from 00:00–06:00 to 23:30–05:30 while preserving
-  the original 32 A preparation receipt and checking both Pause revisions.
+  the original 32 A preparation receipt and checking both Pause revisions. Verify superseded idle
+  recovery holds against their completed operator commands and device acknowledgement.
 
 ## 0.3.0-rc13
 
