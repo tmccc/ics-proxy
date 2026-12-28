@@ -36,6 +36,7 @@ from tools.check_proxy_rollback import backup_ordinary_settled
         "lost",
         "retry",
         "limit",
+        "wire_session",
         "rejected",
         "malformed",
         "no_proof",
@@ -99,7 +100,7 @@ def test_superseded_idle_introduction(damage):
         del meta["managed_release_reconciliation"]
     with closing(sqlite3.connect(":memory:")) as db:
         db.execute("CREATE TABLE managed_requests (id, action, revision, state, result)")
-        db.execute("CREATE TABLE owner_command_wires (request,action,boot,limit_a,reply)")
+        db.execute("CREATE TABLE owner_command_wires (request,action,boot,local,limit_a,reply)")
         for ident, action, revision, outcome in [
             (pause_id, "pause", 4, pause),
             (return_id, "app_control", 5, returned),
@@ -116,11 +117,12 @@ def test_superseded_idle_introduction(damage):
             )
         if damage != "lost":
             db.execute(
-                "INSERT INTO owner_command_wires VALUES (?,?,?,?,?)",
+                "INSERT INTO owner_command_wires VALUES (?,?,?,?,?,?)",
                 (
                     return_id,
                     "SetChargingProfile",
                     boot,
+                    42 if damage == "wire_session" else None,
                     16 if damage == "limit" else 32,
                     "Rejected" if damage == "rejected" else "Accepted",
                 ),

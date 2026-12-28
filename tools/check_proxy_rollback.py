@@ -744,9 +744,9 @@ def backup_ordinary_settled(db: sqlite3.Connection, meta: dict[str, Any], revisi
     ):
         return False
     wires = db.execute(
-        "SELECT action,boot,limit_a,reply FROM owner_command_wires WHERE request=?", (restored,)
+        "SELECT action,boot,local,limit_a,reply FROM owner_command_wires WHERE request=?", (restored,)
     ).fetchmany(2)
-    return wires == [("SetChargingProfile", boot, current, "Accepted")]
+    return wires == [("SetChargingProfile", boot, None, current, "Accepted")]
 
 
 # Check the archived state only. A verified backup leaves live charger and build checks to their own procedures.
