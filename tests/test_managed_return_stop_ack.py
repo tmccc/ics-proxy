@@ -84,8 +84,8 @@ async def test_return_rolls_back_after_lifecycle_advances_before_publication(
         verified = []
 
         # Advance the journal after the actual profile and composite replies, before ownership is published.
-        async def verify_with_late_lifecycle(call, limit, epoch, *, guard=None):
-            reply = await verify(call, limit, epoch, guard=guard)
+        async def verify_with_late_lifecycle(call, limit, epoch, *, guard=None, release=None):
+            reply = await verify(call, limit, epoch, guard=guard, release=release)
             assert isinstance(reply, Reply) and reply.frame[2] == {"status": "Accepted"}
             verified.append(limit)
             if limit > 0 and len(verified) == 1:
