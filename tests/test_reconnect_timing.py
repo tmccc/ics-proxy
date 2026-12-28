@@ -144,6 +144,7 @@ async def test_reconnect_at_verified_zero(tmp_path, tls, unused_tcp_port, monkey
         real = b.device.answer
         probes = []
 
+        # Simulate two future schedules or an unsafe nonzero limit, then return the real device reply.
         def reply(action, payload):
             value = real(action, payload)
             if action == "GetCompositeSchedule" and len(probes) < 2:
@@ -154,6 +155,7 @@ async def test_reconnect_at_verified_zero(tmp_path, tls, unused_tcp_port, monkey
                     value["scheduleStart"] = (datetime.now(UTC) + timedelta(seconds=10)).isoformat()
             return value
 
+        # Hold the first reply while a Pause or invalidation supersedes the outstanding read.
         async def block(action, payload):
             if action == "GetCompositeSchedule" and not observed.is_set():
                 observed.set()
