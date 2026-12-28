@@ -672,6 +672,83 @@ def require_backup_pause(db: sqlite3.Connection, meta: dict[str, Any], ceiling: 
     return intent.revision
 
 
+# A completed operator recovery can leave its earlier, idle introduction record in the predecessor journal.
+# This exception only applies to a backup. A current Pause and the stopped-journal checks remain mandatory.
+def backup_ordinary_settled(db: sqlite3.Connection, meta: dict[str, Any], revision: int) -> bool:
+    hold = meta.get("managed_ordinary_recovery", {})
+    if not isinstance(hold, dict):
+        return False
+    if not hold or hold.get("state") == "complete":
+        return True
+    proof = meta.get("managed_release_reconciliation", {})
+    if not isinstance(proof, dict):
+        return False
+    prior = proof.get("prior_fault")
+    old = hold.get("revision")
+    current = hold.get("selected_a")
+    request = receipt_id(proof.get("pause_request"))
+    boot = receipt_id(proof.get("boot_observation"))
+    if (
+        set(hold) != {"state", "reason", "revision", "at_epoch", "local", "start", "selected_a"}
+        or hold["state"] != "holding"
+        or hold["reason"] != "restricted_introduction"
+        or hold["local"] is not None
+        or hold["start"] is not None
+        or type(current) is not int
+        or not 6 <= current <= 32
+        or type(old) is not int
+        or not 0 <= old <= revision - 3
+        or type(proof.get("revision")) is not int
+        or proof["revision"] != old + 1
+        or not isinstance(prior, dict)
+        or prior.get("classification") != "owner_release_unconfirmed"
+        or proof.get("zero_hold_retained") is not True
+        or proof.get("charging_started") is not False
+        or not isinstance(proof.get("native_digest"), str)
+        or not re.fullmatch(r"[a-f0-9]{64}", proof["native_digest"])
+        or request is None
+        or boot is None
+    ):
+        return False
+    rows = db.execute(
+        "SELECT id,action,revision,result FROM managed_requests WHERE state='completed' "
+        "AND ((action='pause' AND revision=?) OR (action='app_control' AND revision=?)) ORDER BY rowid",
+        (old, old + 1),
+    ).fetchmany(3)
+    if len(rows) != 2 or rows[0][:3] != (request, "pause", old) or rows[1][1:3] != ("app_control", old + 1):
+        return False
+    restored = receipt_id(rows[1][0])
+    pause, returned = (json.loads(row[3], object_pairs_hook=unique_object) for row in rows)
+    if not isinstance(pause, dict) or not isinstance(returned, dict) or restored is None:
+        return False
+    binding = decode_pause_request(request, pause)
+    times = [
+        hold["at_epoch"],
+        prior.get("at_epoch"),
+        pause.get("accepted_at"),
+        proof.get("at_epoch"),
+        pause.get("completed_at"),
+    ]
+    if (
+        not all(type(t) in (int, float) and 0 < t < 2**53 for t in times)
+        or times != sorted(times)
+        or pause.get("pause_verified") is not True
+        or binding is None
+        or set(pause["_pause"]) != {"revision", "local", "hold"}
+        or binding.revision != old + 1
+        or binding.local is not None
+        or receipt_id(binding.hold) is None
+        or returned.get("app_control_enabled") is not True
+        or returned.get("charging_started") is not False
+        or returned.get("_return") != {"ticket": binding.hold, "boot": boot, "local": None}
+    ):
+        return False
+    wires = db.execute(
+        "SELECT action,boot,limit_a,reply FROM owner_command_wires WHERE request=?", (restored,)
+    ).fetchmany(2)
+    return wires == [("SetChargingProfile", boot, current, "Accepted")]
+
+
 # Check the archived state only. A verified backup leaves live charger and build checks to their own procedures.
 def check_rollback_backup(config: TrialConfig, backup: Path) -> BackupCheck:
     try:
@@ -704,13 +781,13 @@ def check_rollback_backup(config: TrialConfig, backup: Path) -> BackupCheck:
             for key, states in (
                 ("managed_test_charge", ("completed",)),
                 ("managed_current_change", ("completed", "cancelled")),
-                ("managed_ordinary_recovery", ("complete",)),
             ):
                 value = meta.get(key, {})
                 require(
                     isinstance(value, dict) and (not value or value.get("state") in states),
                     "unresolved_device_change",
                 )
+            require(backup_ordinary_settled(db, meta, revision), "unresolved_device_change")
             if RECOVERY_METADATA.intersection(meta):
                 require(recovery_history_settled(db, meta, revision), "unsettled_vendor_recovery")
         return BackupCheck(True, "settled_checkpointed_backup", revision)

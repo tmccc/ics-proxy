@@ -115,6 +115,12 @@ recommissioning. It checks the earlier verified Pause, the archived and active s
 saved plan and command fingerprint, and the unchanged current limit and history policy. It then
 checks the backup's own Pause and reports that revision. An unsent attempt cannot prove the change.
 
+A past idle introduction can still be recorded as holding after an operator has recovered from an
+unconfirmed release. The backup check recognises a superseded hold only when the exact intervening
+Pause, independent zero proof, Return and acknowledged profile agree on the revisions, hold ticket,
+charger Boot and selected limit. It still requires the current verified Pause, settled history and shutdown.
+If any of those proofs are missing, preserve the journal and investigate before proceeding.
+
 The journal stores fingerprints for the full native schedules and the individual plan bodies.
 Keep the original commissioning files privately if you need to compare the native defaults as well.
 If the checker reports `unresolved_current_preparation`, preserve the journal and investigate the
